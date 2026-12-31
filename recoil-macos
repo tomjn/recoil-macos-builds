@@ -530,6 +530,7 @@ def compile_and_package(cfg, git, plan, *, resume, keep, test):
 		raise Stop(f"the packaged engine reports version {reported!r}, expected {version!r}")
 	record = contents(cfg, git, plan, mesa, failures)
 	(dist / f"{out.name}.contents.md").write_text(record)
+	(HERE / "builds").mkdir(exist_ok=True)
 	(HERE / "builds" / f"{version}.md").write_text(record)
 	if not keep:
 		shutil.rmtree(build)
