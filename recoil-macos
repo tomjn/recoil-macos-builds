@@ -436,10 +436,17 @@ def explain(plan, cfg):
 
 # --- building -------------------------------------------------------------
 
+def submodules(git, rev):
+	return {l.split("\t", 1)[1] for l in git("ls-tree", "-r", rev).splitlines() if l.startswith("160000 ")}
+
+
 def apply_plan(git, plan):
 	"""Check the branch out and move it forward to the planned commits."""
 	if git("status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"):
 		raise Stop(f"{git.path} has uncommitted changes")
+	# Git leaves these behind on a switch, and the build picks up any AI it finds. Refuses if one has local changes.
+	for path in sorted(submodules(git, "HEAD") - submodules(git, plan.tip)):
+		git("submodule", "deinit", "-q", "--", path)
 	if git.has("refs/heads/" + plan.branch):
 		git("switch", "-q", plan.branch)
 	else:

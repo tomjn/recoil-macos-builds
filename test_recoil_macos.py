@@ -212,6 +212,17 @@ class Repo(unittest.TestCase):
 			self.assertTrue(rm.Tracker(CFG, self.items, git).assemble("2026.09.03").pick("add"))
 		self.assertEqual(look(), before)
 
+	def test_switching_clears_submodules_the_version_lacks(self):
+		tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(tmp.cleanup)
+		self.sh("init", "-q", tmp.name)
+		self.sh("-C", tmp.name, "-c", "user.name=A", "-c", "user.email=a@example.com", "commit", "-q", "--allow-empty", "-m", "ai")
+		self.sh("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", tmp.name, "AI/Extra")
+		self.sh("commit", "-q", "-m", "add an AI")
+		self.assertTrue((self.dir / "AI/Extra/.git").exists())
+		self.plan("2026.09.03", apply=True)
+		self.assertFalse((self.dir / "AI/Extra").exists())
+
 	def test_refuses_uncommitted_changes(self):
 		self.pull(1, [{"c": "c\n"}])
 		(self.dir / "a").write_text("mine\n")
