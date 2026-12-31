@@ -1,0 +1,23 @@
+# Where things are. Edit the paths if you build on another machine.
+engine = "~/dev/RecoilEngine-macos"      # RecoilEngine clone the builds are made in
+mesa = "~/dev/mesa-install-26.3.2"       # see coding-agents/MACOS_BUILD.md in the clone
+upstream = "beyond-all-reason/RecoilEngine"
+upstream_remote = "origin"
+fork = "tomjn/RecoilEngine"
+fork_remote = "fork"
+
+# The board
+owner = "tomjn"
+board = 1
+
+# Versions shown by `status` when none are named
+versions = ["integration", "2026.07.04", "2026.09.02", "2026.09.03", "2026.11.08"]
+
+# `suggestions` reads comments here made on or after the date
+suggestions_pr = 3271
+suggestions_since = "2026-12-28"
+
+jobs = 8
+sysroot = "/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk"
+# Linux-only test programs that cannot compile on macOS. Any other compile failure stops the build.
+expected_compile_failures = ["test_ThreadPool", "test_Mutex"]

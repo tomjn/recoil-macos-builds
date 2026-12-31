@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+"""Work out which pull requests a macOS engine version needs, then build it. See README.md."""
+import argparse
+import contextlib
+import datetime
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+HERE = pathlib.Path(__file__).resolve().parent
+RELEASE = re.compile(r"\d{4}\.\d{2}\.\d{2}")
+NS = "refs/recoil-macos"
+TRAILER = "Carried-from"
+
+
+class Stop(Exception):
+	"""Something the person running this has to deal with."""
+
+
+# --- versions -------------------------------------------------------------
+
+def vkey(version):
+	return tuple(int(x) for x in version.split("."))
+
+
+def excluded(version, rule):
+	"""Does a "Not for" rule such as "2026.09.03, <=2026.07.04, integration" cover this version?"""
+	for term in re.split(r"[,\s]+", rule.strip()):
+		m = re.fullmatch(r"(<=|>=|<|>)?(\d{4}\.\d{2}\.\d{2}|integration)", term)
+		if not term:
+			continue
+		if not m or (m[1] and m[2] == "integration"):
+			raise Stop(f'cannot read "Not for" rule: {term!r}')
+		op, other = m[1], m[2]
+		if not op:
+			if version == other:
+				return True
+		elif version != "integration":
+			a, b = vkey(version), vkey(other)
+			if {"<=": a <= b, ">=": a >= b, "<": a < b, ">": a > b}[op]:
+				return True
+	return False
+
+
+# --- git ------------------------------------------------------------------
+
+class Git:
+	def __init__(self, path):
+		self.path = pathlib.Path(path).expanduser()
+		self.env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+
+	def raw(self, *args, input=None, env=None):
+		return subprocess.run(["git", *args], cwd=self.path, env=dict(self.env, **(env or {})),
+			input=input, capture_output=True, text=True, errors="replace")
+
+	def __call__(self, *args, **kw):
+		r = self.raw(*args, **kw)
+		if r.returncode:
+			raise Stop(f"git {' '.join(args[:3])} failed: {r.stderr.strip()[:600]}")
+		return r.stdout.strip()
+
+	def has(self, rev):
+		return self.raw("rev-parse", "--verify", "-q", rev + "^{commit}").returncode == 0
+
+	def is_ancestor(self, a, b):
+		return self.raw("merge-base", "--is-ancestor", a, b).returncode == 0
+
+	@contextlib.contextmanager
+	def scratch(self):
+		"""New objects go to a temporary directory, so a plan leaves the clone alone."""
+		objects = self("rev-parse", "--path-format=absolute", "--git-path", "objects")
+		before = self.env
+		with tempfile.TemporaryDirectory() as tmp:
+			self.env = dict(before, GIT_OBJECT_DIRECTORY=tmp, GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
+			try:
+				yield
+			finally:
+				self.env = before
+
+	def commits(self, *revs):
+		"""Commits in the range, oldest first, with what is needed to recognise a cherry-pick."""
+		log = self("log", "--no-merges", "--reverse", "--format=%H%x1f%an%x1f%s%x1f%ct%x1f%B%x1e", *revs)
+		patches = self.raw("log", "-p", "--no-merges", "--no-color", "--format=commit %H", *revs).stdout
+		ids = {b: a for a, b in (l.split() for l in self.raw("patch-id", "--stable", input=patches).stdout.splitlines())}
+		out = []
+		for record in log.split("\x1e"):
+			if record.strip():
+				sha, author, subject, when, body = record.strip("\n").split("\x1f")
+				out.append(dict(sha=sha, author=author, subject=subject, when=int(when), body=body, patch=ids.get(sha)))
+		return out
+
+	def merge(self, ours, theirs, base=None):
+		"""Merge without touching files. Returns (tree, conflicting files)."""
+		r = self.raw("merge-tree", "--write-tree", *([f"--merge-base={base}"] if base else []), ours, theirs)
+		if r.returncode > 1 or not r.stdout:
+			raise Stop(f"git merge-tree failed: {r.stderr.strip()[:600]}")
+		files = sorted({l.rsplit(" in ", 1)[-1] for l in r.stdout.splitlines() if l.startswith("CONFLICT")})
+		return (None, files or ["unknown file"]) if r.returncode else (r.stdout.split()[0], [])
+
+
+# --- what a branch already carries ----------------------------------------
+
+class Branch:
+	"""The commits a branch has on top of the upstream code it is based on."""
+
+	def __init__(self, git, rev, *upstream):
+		self.shas, self.patches, self.sources, self.subjects = set(), set(), set(), {}
+		for c in git.commits(rev, "--not", *upstream):
+			self.shas.add(c["sha"])
+			self.patches.add(c["patch"])
+			self.sources.update(re.findall(r"cherry picked from commit ([0-9a-f]{40})", c["body"]))
+			self.sources.update(re.findall(TRAILER + r": \S+ ([0-9a-f]{40})", c["body"]))
+			key = (c["author"], c["subject"])
+			self.subjects[key] = max(c["when"], self.subjects.get(key, 0))
+
+	def match(self, c):
+		if c["sha"] in self.shas or c["sha"] in self.sources or (c["patch"] and c["patch"] in self.patches):
+			return "carried"
+		when = self.subjects.get((c["author"], c["subject"]))
+		if when is None:
+			return "missing"
+		# Same commit with other contents. Our conflict fix if the pull request has not moved since.
+		return "carried" if c["when"] <= when else "changed"
+
+
+# --- the board and pull requests ------------------------------------------
+
+def gh(*args, input=None):
+	r = subprocess.run(["gh", *args], input=input, capture_output=True, text=True)
+	if r.returncode:
+		raise Stop(f"gh {' '.join(args[:3])} failed: {r.stderr.strip()[:600]}")
+	return r.stdout
+
+
+def graphql(query):
+	return json.loads(gh("api", "graphql", "--input", "-", input=json.dumps({"query": query})))["data"]
+
+
+class Item:
+	def __init__(self, repo, number, **kw):
+		self.repo, self.number = repo, number
+		self.id = kw.get("id")
+		self.title = kw.get("title", "")
+		self.decision = kw.get("decision", "Suggested")
+		self.rank = kw.get("rank")
+		self.not_for = kw.get("not_for", "")
+		self.needs = [int(n) for n in re.findall(r"\d+", kw.get("needs", ""))]
+		self.only = re.findall(r"[0-9a-f]{7,40}", kw.get("only", ""))
+		self.notes = kw.get("notes", "")
+		self.state, self.merge, self.base, self.head, self.author = "OPEN", None, None, None, ""
+		self.published = kw.get("published", {})
+
+	def name(self, cfg):
+		return f"#{self.number}" if self.repo == cfg["upstream"] else f"fork #{self.number}"
+
+	def link(self, cfg):
+		return f"[{self.name(cfg)}](https://github.com/{self.repo}/pull/{self.number})"
+
+
+def pull_details(items):
+	"""Fill in the live state of each pull request. Returns the ones that are not pull requests."""
+	wrong = []
+	for start in range(0, len(items), 40):
+		part = items[start:start + 40]
+		query = "".join(
+			f'p{i}: repository(owner:"{it.repo.split("/")[0]}",name:"{it.repo.split("/")[1]}")'
+			f"{{issueOrPullRequest(number:{it.number}){{... on PullRequest"
+			"{title state baseRefName headRefOid author{login} mergeCommit{oid}}}}" for i, it in enumerate(part))
+		data = graphql("{" + query + "}")
+		for i, it in enumerate(part):
+			pr = (data[f"p{i}"] or {}).get("issueOrPullRequest")
+			if not pr:
+				wrong.append(it)
+				continue
+			it.title, it.state, it.base, it.head = pr["title"], pr["state"], pr["baseRefName"], pr["headRefOid"]
+			it.author = (pr["author"] or {}).get("login", "ghost")
+			it.merge = (pr["mergeCommit"] or {}).get("oid") if pr["state"] == "MERGED" else None
+	return wrong
+
+
+def read_board(cfg):
+	raw = json.loads(gh("project", "item-list", str(cfg["board"]), "--owner", cfg["owner"], "--format", "json", "-L", "1000"))
+	items = []
+	for r in raw["items"]:
+		c = r["content"]
+		if c.get("type") != "PullRequest":
+			continue
+		items.append(Item(c["repository"].removeprefix("https://github.com/"), c["number"], id=r["id"], title=c["title"],
+			decision=r.get("decision", "Suggested"), rank=r.get("rank"), not_for=r.get("not for", ""),
+			needs=r.get("needs first", ""), only=r.get("only commits", ""), notes=r.get("notes", ""),
+			published={k: r.get(k.lower(), "") for k in COMPUTED}))
+	pull_details(items)
+	return items
+
+
+COMPUTED = ("To add", "Carried", "Already in", "Check")
+
+
+# --- planning -------------------------------------------------------------
+
+class Tracker:
+	def __init__(self, cfg, items, git):
+		self.cfg, self.items, self.git = cfg, items, git
+		self.master = f"{NS}/master"
+		self._merged, self._commits = {}, {}
+
+	def fetch(self, versions):
+		ups = [f"+refs/heads/master:{self.master}"]
+		ups += [f"+refs/tags/{v}:{NS}/tags/{v}" for v in versions if v != "integration"]
+		specs = {self.cfg["upstream"]: ups, self.cfg["fork"]: []}
+		for it in self.items:
+			specs[it.repo].append(f"+refs/pull/{it.number}/head:{self.pr_ref(it)}")
+		for repo, remote in ((self.cfg["upstream"], "upstream_remote"), (self.cfg["fork"], "fork_remote")):
+			if specs[repo]:
+				self.git("fetch", "-q", "--no-tags", self.cfg[remote], *specs[repo])
+
+	def pr_ref(self, it):
+		return f"{NS}/pr/{it.repo.split('/')[0]}/{it.number}"
+
+	def branch_name(self, version):
+		return "macos/integration" if version == "integration" else f"macos/release-{version}"
+
+	def find(self, name):
+		"""The local branch, or the fork's copy on a machine that has never built it."""
+		for ref in (f"refs/heads/{name}", f"refs/remotes/{self.cfg['fork_remote']}/{name}"):
+			if self.git.has(ref):
+				return ref
+
+	def upstream_ref(self, version):
+		return self.master if version == "integration" else f"{NS}/tags/{version}"
+
+	def start(self, version):
+		"""The branch to build on. A new version starts from the newest older one, which has
+		the conflict fixes and the commits only release builds carry."""
+		own = self.find(self.branch_name(version))
+		if own:
+			return own
+		tag = self.upstream_ref(version)
+		refs = self.git("for-each-ref", "--format=%(refname)", "refs/heads/macos",
+			f"refs/remotes/{self.cfg['fork_remote']}/macos").splitlines()
+		older = {m[1] for r in refs if (m := re.search(r"/macos/release-(\d{4}\.\d{2}\.\d{2})$", r))}
+		names = [self.branch_name(v) for v in sorted(older, key=vkey, reverse=True) if vkey(v) < vkey(version)]
+		for name in [*names, "macos/integration"]:
+			ref = self.find(name)
+			# A branch holding upstream commits newer than the tag would leak them into the build.
+			if ref and self.git.is_ancestor(self.git("merge-base", ref, self.master), tag):
+				return ref
+		raise Stop(f"no branch to start {version} from: every one has upstream commits that {version} lacks")
+
+	def merged_numbers(self, ref):
+		"""Upstream pull requests in a ref by their squash subject, which also finds backports."""
+		if ref not in self._merged:
+			self._merged[ref] = {int(m[1]) for s in self.git("log", "--format=%s", ref).splitlines()
+				if (m := re.search(r"\(#(\d+)\)$", s))}
+		return self._merged[ref]
+
+	def in_upstream(self, it, version):
+		if it.repo != self.cfg["upstream"] or it.state != "MERGED":
+			return False
+		ref = self.upstream_ref(version)
+		return it.number in self.merged_numbers(ref) or bool(it.merge and self.git.has(it.merge) and self.git.is_ancestor(it.merge, ref))
+
+	def sources(self, it):
+		"""The lists of commits that would each count as having this pull request, best first."""
+		if (it.repo, it.number) not in self._commits:
+			g, head = self.git, self.pr_ref(it)
+			if it.only:
+				lists = [[g.commits("-1", sha)[0] for sha in it.only]]
+			else:
+				base = [self.master] if it.repo == self.cfg["upstream"] else [self.master, self.find(it.base) or self.master]
+				lists = [g.commits(head, "--not", *base)]
+				if it.merge and g.has(it.merge):
+					parents = g("rev-list", "--parents", "-1", it.merge).split()[1:]
+					lists.insert(0, g.commits("-1", it.merge) if len(parents) == 1 else g.commits(it.merge, "^" + parents[0]))
+			self._commits[it.repo, it.number] = [l for l in lists if l]
+		return self._commits[it.repo, it.number]
+
+	def wanted(self, it, version):
+		if it.decision != "Accepted" or excluded(version, it.not_for):
+			return False
+		if it.repo == self.cfg["fork"]:
+			return it.base == self.branch_name(version)  # a backport is only for the branch it targets
+		return True
+
+	def status(self, it, version, branch):
+		"""(state, commits still missing)"""
+		if self.in_upstream(it, version):
+			return "in", []
+		lists = self.sources(it)
+		if not lists:
+			return "empty", []
+		matches = [[(c, branch.match(c)) for c in l] for l in lists]
+		if any(all(m == "carried" for _, m in l) for l in matches):
+			return "carried", []
+		if not self.wanted(it, version):
+			return "no", []
+		best = min(matches, key=lambda l: sum(m == "missing" for _, m in l) / len(l))
+		if any(m == "changed" for _, m in best):
+			return "changed", []
+		return "add", [c for c, m in best if m == "missing"]
+
+	def ordered(self):
+		"""Rank order, with whatever an item needs first moved ahead of it."""
+		by_number = {(it.repo, it.number): it for it in self.items}
+		done, out = set(), []
+
+		def visit(it, path=()):
+			key = (it.repo, it.number)
+			if key in path:
+				raise Stop(f'"Needs first" goes in a circle at {it.name(self.cfg)}')
+			if key in done:
+				return
+			for n in it.needs:
+				if need := by_number.get((it.repo, n)):
+					visit(need, (*path, key))
+			done.add(key)
+			out.append(it)
+
+		for it in sorted(self.items, key=lambda i: (i.rank is None, i.rank or 0, i.number)):
+			visit(it)
+		return out
+
+	def assemble(self, version):
+		"""Work out the branch for a version. Creates commits but moves no branch."""
+		g, start, upstream = self.git, self.start(version), self.upstream_ref(version)
+		if not g.has(upstream):
+			raise Stop(f"upstream has no {version}")
+		tip = g("rev-parse", start)
+		plan = Plan(version, self.branch_name(version), start, tip)
+		if not g.is_ancestor(upstream, tip):
+			what = "master" if version == "integration" else f"tag '{version}'"
+			tree, files = g.merge(tip, upstream)
+			if files:
+				plan.merge_conflict = files
+				return plan
+			tip = g("commit-tree", tree, "-p", tip, "-p", g("rev-parse", upstream + "^{commit}"), "-m", f"Merge {what} into {plan.branch}")
+			plan.merged = what
+		branch = Branch(g, start, self.master, upstream)
+		held = set()
+		for it in self.ordered():
+			state, missing = self.status(it, version, branch)
+			detail = ""
+			if state == "add":
+				blocked = [n for n in it.needs if (it.repo, n) in held]
+				unknown = [n for n in it.needs if not any(o.number == n and o.repo == it.repo for o in self.items)]
+				if blocked or unknown:
+					state, detail = "held", ("waits for " + ", ".join(f"#{n}" for n in blocked)) if blocked \
+						else "needs " + ", ".join(f"#{n}" for n in unknown) + ", which is not on the board"
+				else:
+					before = tip
+					for c in missing:
+						tree, files = g.merge(tip, c["sha"], c["sha"] + "^")
+						if files:
+							state, detail, plan.stuck[it] = "conflict", ", ".join(files), missing
+							tip = before
+							break
+						if tree != g("rev-parse", tip + "^{tree}"):
+							tip = self.copy(c, tree, tip, it)
+					if state == "add" and tip == before:
+						state = "carried"
+			needed = state in ("conflict", "held") or (state in ("no", "empty") and self.wanted(it, version))
+			if needed or (state == "no" and it.decision != "Accepted"):
+				held.add((it.repo, it.number))
+			plan.rows.append((it, state, detail))
+		plan.tip = tip
+		return plan
+
+	def copy(self, c, tree, parent, it):
+		"""Cherry-pick a commit, keeping its author and recording where it came from."""
+		g = self.git
+		name, mail, date = g("show", "-s", "--format=%an%x1f%ae%x1f%aI", c["sha"]).split("\x1f")
+		message = g("interpret-trailers", "--trailer", f"{TRAILER}: {it.repo}#{it.number} {c['sha']}", input=c["body"].strip() + "\n")
+		return g("commit-tree", tree, "-p", parent, input=message + "\n",
+			env=dict(GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=mail, GIT_AUTHOR_DATE=date))
+
+
+class Plan:
+	def __init__(self, version, branch, start, tip):
+		self.version, self.branch, self.start, self.start_sha, self.tip = version, branch, start, tip, tip
+		self.merged, self.merge_conflict, self.rows, self.stuck = None, [], [], {}
+
+	def pick(self, *states):
+		return [r for r in self.rows if r[1] in states]
+
+	@property
+	def blocked(self):
+		return bool(self.merge_conflict or self.pick("conflict", "held"))
+
+
+WORDS = {"in": "In upstream", "carried": "Carried", "add": "To add", "conflict": "Conflict", "held": "On hold",
+	"changed": "Newer upstream", "no": "", "empty": "No commits"}
+
+
+def short(ref):
+	return re.sub(r"^refs/(heads|remotes)/", "", ref)
+
+
+def show(plan, cfg):
+	print(f"\n{plan.version}")
+	print(f"  starts from {short(plan.start)}" + (f", merges {plan.merged}" if plan.merged else ""))
+	if plan.merge_conflict:
+		print(f"  merging {plan.version} conflicts in {', '.join(plan.merge_conflict)}")
+		return
+	for states, title in ((("add",), "adding"), (("conflict",), "conflicts, needs a person"), (("held",), "on hold"),
+			(("changed",), "carried, but the pull request has newer commits"), (("empty",), "no commits found")):
+		for i, (it, _, detail) in enumerate(plan.pick(*states)):
+			if not i:
+				print(f"  {title}:")
+			print(f"    {it.name(cfg):<11} {it.title}" + (f"  [{detail}]" if detail else ""))
+	print(f"  already there: {len(plan.pick('carried'))} carried, {len(plan.pick('in'))} in upstream")
+
+
+def explain(plan, cfg):
+	"""How to clear what stopped the plan."""
+	lines = []
+	if plan.merge_conflict:
+		new = f"-c {plan.branch} {short(plan.start)}" if not plan.start.endswith(plan.branch) else plan.branch
+		target = f"{NS}/master" if plan.version == "integration" else f"{NS}/tags/{plan.version}"
+		lines += [f"git switch {new}", f"git merge {target}", "# fix the conflicts and commit"]
+	elif plan.stuck:
+		lines.append(f"git switch {plan.branch}")
+		for it, commits in plan.stuck.items():
+			lines.append(f"# {it.name(cfg)} {it.title}")
+			lines.append("git cherry-pick -x " + " ".join(c["sha"][:12] for c in commits))
+		lines.append("# fix the conflicts and commit after each one")
+	if not lines:
+		return ""
+	return "\nIn " + str(pathlib.Path(cfg["engine"]).expanduser()) + ":\n\n" + "\n".join("  " + l for l in lines) + "\n\nThen run the same command again."
+
+
+# --- building -------------------------------------------------------------
+
+def apply_plan(git, plan):
+	"""Check the branch out and move it forward to the planned commits."""
+	if git("status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"):
+		raise Stop(f"{git.path} has uncommitted changes")
+	if git.has("refs/heads/" + plan.branch):
+		git("switch", "-q", plan.branch)
+	else:
+		git("switch", "-q", "--no-track", "-c", plan.branch, plan.start_sha)
+	git("merge", "-q", "--ff-only", plan.tip)
+
+
+def step(title, log, command, cwd, env=None, ok=(0,)):
+	print(f"  {title}, log in {log}", flush=True)
+	with open(log, "w") as f:
+		r = subprocess.run([str(c) for c in command], cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT)
+	if r.returncode not in ok:
+		raise Stop(f"{title} failed, see {log}")
+	return pathlib.Path(log).read_text(errors="replace")
+
+
+def compile_and_package(cfg, git, plan, *, resume, keep, test):
+	version, root = plan.version, git.path
+	mesa = pathlib.Path(cfg["mesa"]).expanduser()
+	if len(list(mesa.glob("lib/libgallium-*.dylib"))) != 1:
+		raise Stop(f"no Mesa at {mesa}")
+	print("  updating submodules", flush=True)
+	git("submodule", "update", "--init", "--recursive")
+	stray = git("status", "--porcelain", "--", "AI/Skirmish")
+	if stray:
+		raise Stop(f"AI/Skirmish does not match the branch, and the build would include it. Move these out of the way:\n{stray}")
+	build = root / f"build-{version}"
+	if build.exists() and not resume:
+		raise Stop(f"{build} is left over from an earlier build. Delete it, or continue it with --resume")
+	dist = root / "dist" / datetime.date.today().isoformat()
+	dist.mkdir(parents=True, exist_ok=True)
+	label = git("describe", "--tags", "--always", "--abbrev=7") if version == "integration" else version
+	out = dist / f"recoil_{label}_arm64-macos"
+	log = lambda name: dist / f"{version}-{name}.log"
+	env = dict(os.environ, CCACHE_BASEDIR=str(root), CCACHE_NOHASHDIR="1")
+	brew = "/opt/homebrew"
+	step("configuring", log("configure"), ["cmake", "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+		f"-DCMAKE_C_COMPILER={brew}/bin/gcc-16", f"-DCMAKE_CXX_COMPILER={brew}/bin/g++-16", f"-DCMAKE_OSX_SYSROOT={cfg['sysroot']}",
+		f"-DOPENAL_INCLUDE_DIR={brew}/opt/openal-soft/include/AL", f"-DOPENAL_LIBRARY={brew}/opt/openal-soft/lib/libopenal.dylib",
+		"-DCMAKE_C_COMPILER_LAUNCHER=ccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
+		*([] if version == "integration" else [f"-DVERSION_OVERRIDE={version}"])], root, env)
+	text = step("compiling", log("compile"), ["ninja", "-C", build, "-k", "0", "-j", cfg["jobs"]], root, env, ok=(0, 1))
+	failed = re.findall(r"^FAILED: (?:\[code=\d+\] )?(\S+)", text, re.M)
+	bad = [f for f in failed if not any(f"/{name}.dir/" in f for name in cfg["expected_compile_failures"])]
+	if bad or ("ninja: build stopped" in text and not failed):
+		raise Stop("compiling failed: " + ", ".join(bad or ["no target named"]) + f", see {log('compile')}")
+	failures = None
+	if test:
+		text = step("running the tests", log("test"), ["ctest", "--test-dir", build, "-j", cfg["jobs"]], root, env, ok=(0, 8))
+		failures = re.findall(r"^\s+\d+ - (\S+) \((.+)\)$", text, re.M)
+		print("  tests: " + (", ".join(f"{n} {w.lower()}" for n, w in failures) if failures else "all passed"))
+	if out.exists():
+		shutil.rmtree(out)
+	step("installing", log("install"), ["cmake", "--install", build, "--prefix", out], root, env)
+	step("packaging", log("package"), [sys.executable, HERE / "package.py", out, mesa], root, env)
+	reported = subprocess.run([str(out / "spring"), "--sync-version"], capture_output=True, text=True).stdout.strip()
+	if version != "integration" and reported != version:
+		raise Stop(f"the packaged engine reports version {reported!r}, expected {version!r}")
+	record = contents(cfg, git, plan, mesa, failures)
+	(dist / f"{out.name}.contents.md").write_text(record)
+	(HERE / "builds" / f"{version}.md").write_text(record)
+	if not keep:
+		shutil.rmtree(build)
+	print(f"  package: {out}.7z\n  contents: {HERE / 'builds' / (version + '.md')}")
+	print(f"  the branch is local only, share it with: git push {cfg['fork_remote']} {plan.branch}")
+
+
+def contents(cfg, git, plan, mesa, failures):
+	mesa_version = next(mesa.glob("lib/libgallium-*.dylib")).stem.removeprefix("libgallium-")
+	tests = "not run" if failures is None else ", ".join(f"{n} ({w.lower()})" for n, w in failures) or "none"
+	lines = [f"# {plan.version} for Apple Silicon", "",
+		f"- Built: {datetime.date.today().isoformat()}",
+		f"- Commit: {git('rev-parse', plan.branch)} on `{plan.branch}`",
+		f"- Started from: `{short(plan.start)}` at {plan.start_sha}",
+		f"- Mesa: {mesa_version}", f"- Failed tests: {tests}", "",
+		"| Pull request | Title | Author | In this build as |", "|---|---|---|---|"]
+	for it, state, _ in plan.rows:
+		if state in ("in", "carried", "add", "changed"):
+			how = {"in": "Part of the release", "changed": "An earlier version"}.get(state, f"Carried, last commit {it.head[:10]}")
+			lines.append(f"| {it.link(cfg)} | {cell(it.title)} | {it.author} | {how} |")
+	return "\n".join(lines) + "\n"
+
+
+# --- output ---------------------------------------------------------------
+
+def cell(text):
+	return text.replace("|", "\\|").replace("<", "&lt;")
+
+
+def matrix(cfg, plans):
+	versions = [p.version for p in plans]
+	rows = {}
+	for p in plans:
+		for it, state, _ in p.rows:
+			rows.setdefault(it, {})[p.version] = WORDS[state]
+	lines = ["# Which build needs which pull request", "",
+		"Generated by `recoil-macos publish`. Change the board, not this file.", "",
+		"- To add: the next build will pick it up", "- Carried: on our branch for that version",
+		"- In upstream: the release already has it, so nothing to do", "- Conflict or On hold: a person has to look at it",
+		"- Newer upstream: we carry it, and the pull request has changed since", "- Blank: not needed there", ""]
+	for title, test in (("Accepted", lambda i: i.decision == "Accepted"), ("Suggested", lambda i: i.decision == "Suggested")):
+		chosen = [it for it in rows if test(it)]
+		if chosen:
+			lines += [f"## {title}", "", "| Pull request | Title | Upstream | " + " | ".join(versions) + " |", "|---" * (len(versions) + 3) + "|"]
+			lines += [f"| {it.link(cfg)} | {cell(it.title)} | {it.state.capitalize()} | " + " | ".join(rows[it].get(v, "") for v in versions) + " |" for it in chosen]
+			lines.append("")
+	return "\n".join(lines)
+
+
+def publish(cfg, plans):
+	(HERE / "STATUS.md").write_text(matrix(cfg, plans))
+	groups = {"To add": ("add",), "Carried": ("carried", "changed"), "Already in": ("in",), "Check": ("conflict", "held", "changed", "empty")}
+	want = {}
+	for p in plans:
+		for it, state, _ in p.rows:
+			for field, states in groups.items():
+				want.setdefault((it, field), [])
+				if state in states:
+					want[it, field].append(p.version)
+	info = json.loads(gh("project", "field-list", str(cfg["board"]), "--owner", cfg["owner"], "--format", "json", "-L", "100"))
+	fields = {f["name"]: f["id"] for f in info["fields"]}
+	project = json.loads(gh("project", "view", str(cfg["board"]), "--owner", cfg["owner"], "--format", "json"))["id"]
+	edits = [(it.id, fields[f], ", ".join(v)) for (it, f), v in want.items() if it.published.get(f, "") != ", ".join(v)]
+	batch = 10  # GitHub refused 40 in one request with "Resource limits for this query exceeded"
+	for start in range(0, len(edits), batch):
+		graphql("mutation{" + "".join(
+			f'e{i}: updateProjectV2ItemFieldValue(input:{{projectId:"{project}",itemId:"{item}",fieldId:"{field}",value:{{text:{json.dumps(value)}}}}}){{clientMutationId}}'
+			for i, (item, field, value) in enumerate(edits[start:start + batch])) + "}")
+	print(f"\nwrote {HERE / 'STATUS.md'} and changed {len(edits)} values on the board")
+
+
+def parse_pull(text, cfg):
+	if m := re.fullmatch(r"(?:https://github\.com/)?([\w.-]+/[\w.-]+?)(?:/pull/|#)(\d+)(?:[/?#].*)?", text):
+		repo, number = m[1], int(m[2])
+	elif m := re.fullmatch(r"#?(\d+)", text):
+		repo, number = cfg["upstream"], int(m[1])
+	else:
+		raise Stop(f"not a pull request: {text}")
+	if repo not in (cfg["upstream"], cfg["fork"]):
+		raise Stop(f"{text} is not on {cfg['upstream']} or {cfg['fork']}")
+	return repo, number
+
+
+def suggestions(cfg, items):
+	"""Pull requests people mention that are not on the board."""
+	known = {(it.repo, it.number) for it in items} | {(cfg["upstream"], cfg["suggestions_pr"])}
+	texts = json.loads(gh("api", "--paginate", "--slurp",
+		f"repos/{cfg['upstream']}/issues/{cfg['suggestions_pr']}/comments?per_page=100&since={cfg['suggestions_since']}T00:00:00Z"))
+	texts = [(c["user"]["login"], c["html_url"], c["body"]) for page in texts for c in page if c["created_at"] >= cfg["suggestions_since"]]
+	issues = json.loads(gh("issue", "list", "--repo", f"{cfg['owner']}/{HERE.name}", "--json", "author,url,body", "-L", "200"))
+	texts += [(i["author"]["login"], i["url"], i["body"]) for i in issues]
+	found = {}
+	for who, where, body in texts:
+		body = body or ""
+		refs = {(m[1], int(m[2])) for m in re.finditer(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", body) if m[1] in (cfg["upstream"], cfg["fork"])}
+		refs |= {(cfg["upstream"], int(n)) for n in re.findall(r"(?<![\w/\[])#(\d{3,})", body)}
+		for ref in refs - known:
+			found.setdefault(ref, (who, where))
+	new = [Item(*ref) for ref in sorted(found)]
+	wrong = pull_details(new)
+	for it in new:
+		if it not in wrong:
+			who, where = found[it.repo, it.number]
+			print(f"{it.name(cfg):<11} {it.state.lower():<7} {it.title}\n            from {who}, {where}")
+
+
+# --- commands -------------------------------------------------------------
+
+def main():
+	parser = argparse.ArgumentParser(prog="recoil-macos", description=__doc__)
+	sub = parser.add_subparsers(dest="command", required=True)
+	p = sub.add_parser("status", help="show what each version needs, changes nothing")
+	p.add_argument("versions", nargs="*")
+	p = sub.add_parser("build", help="apply the missing pull requests, compile, test and package")
+	p.add_argument("versions", nargs="+")
+	p.add_argument("--dry-run", action="store_true", help="only show the plan")
+	p.add_argument("--assemble-only", action="store_true", help="update the branch, do not compile")
+	p.add_argument("--resume", action="store_true", help="continue in an existing build directory")
+	p.add_argument("--keep-build", action="store_true", help="keep the build directory afterwards, about 6 GB")
+	p.add_argument("--no-test", action="store_true", help="skip the unit tests")
+	p = sub.add_parser("add", help="put pull requests on the board")
+	p.add_argument("pulls", nargs="+", help="number, URL or owner/repo#number")
+	p.add_argument("--dry-run", action="store_true")
+	sub.add_parser("suggestions", help="list pull requests people mentioned that are not on the board")
+	sub.add_parser("publish", help="update the board's version columns and STATUS.md")
+	args = parser.parse_args()
+
+	cfg = tomllib.loads((HERE / "config.toml").read_text())
+	git = Git(cfg["engine"])
+	versions = getattr(args, "versions", None) or cfg["versions"]
+	for v in versions:
+		if v != "integration" and not RELEASE.fullmatch(v):
+			raise Stop(f"not a version: {v}")
+
+	items = read_board(cfg)
+	if args.command == "suggestions":
+		return suggestions(cfg, items)
+	if args.command == "add":
+		new = [Item(*parse_pull(t, cfg)) for t in args.pulls]
+		wrong = pull_details(new)
+		if wrong:
+			raise Stop("not a pull request: " + ", ".join(it.name(cfg) for it in wrong))
+		for it in new:
+			there = any((it.repo, it.number) == (o.repo, o.number) for o in items)
+			print(f"{it.name(cfg)} {it.title}: " + ("already on the board" if there else "would be added" if args.dry_run else "added as Suggested"))
+			if not there and not args.dry_run:
+				gh("project", "item-add", str(cfg["board"]), "--owner", cfg["owner"], "--url", f"https://github.com/{it.repo}/pull/{it.number}")
+		return
+
+	tracker = Tracker(cfg, items, git)
+	tracker.fetch(versions)
+	if args.command in ("status", "publish") or args.dry_run:
+		with git.scratch():
+			plans = [tracker.assemble(v) for v in versions]
+		for plan in plans:
+			show(plan, cfg)
+		if args.command == "publish":
+			publish(cfg, plans)
+		return
+	for version in versions:
+		plan = tracker.assemble(version)
+		show(plan, cfg)
+		if not plan.merge_conflict:
+			apply_plan(git, plan)
+		if plan.blocked:
+			raise Stop(f"{version} is not ready to build." + explain(plan, cfg))
+		if not args.assemble_only:
+			compile_and_package(cfg, git, plan, resume=args.resume, keep=args.keep_build, test=not args.no_test)
+
+
+if __name__ == "__main__":
+	try:
+		main()
+	except Stop as e:
+		sys.exit(f"\nstopped: {e}")
