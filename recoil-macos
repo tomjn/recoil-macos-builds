@@ -361,11 +361,15 @@ class Tracker:
 					for c in missing:
 						tree, files = g.merge(tip, c["sha"], c["sha"] + "^")
 						if files:
-							state, detail, plan.stuck[it] = "conflict", ", ".join(files), missing
 							tip = before
+							whole = self.whole(it, missing, tip)
+							if whole:
+								tip, detail = whole, "as one commit"
+							else:
+								state, detail, plan.stuck[it] = "conflict", ", ".join(files), missing
 							break
 						if tree != g("rev-parse", tip + "^{tree}"):
-							tip = self.copy(c, tree, tip, it)
+							tip = self.copy([c], c["body"], tree, tip, it)
 					if state == "add" and tip == before:
 						state = "carried"
 			needed = state in ("conflict", "held") or (state in ("no", "empty") and self.wanted(it, version))
@@ -375,11 +379,26 @@ class Tracker:
 		plan.tip = tip
 		return plan
 
-	def copy(self, c, tree, parent, it):
-		"""Cherry-pick a commit, keeping its author and recording where it came from."""
+	def whole(self, it, commits, tip):
+		"""The pull request as one commit, or None if that conflicts too. Authors often fix conflicts
+		with master in a merge commit, which copying the other commits one by one leaves out."""
+		if it.only or it.state == "MERGED" or len(commits) != len(self.sources(it)[0]):
+			return None
+		g, head = self.git, self.pr_ref(it)
+		tree, files = g.merge(tip, head, g("merge-base", head, self.master))
+		if files:
+			return None
+		if tree == g("rev-parse", tip + "^{tree}"):
+			return tip
+		return self.copy(commits, f"{it.title}\n\nAll of {it.repo}#{it.number} as one commit, including its merges from master.", tree, tip, it)
+
+	def copy(self, commits, body, tree, parent, it):
+		"""Commit with the original author, recording which commits it came from."""
 		g = self.git
-		name, mail, date = g("show", "-s", "--format=%an%x1f%ae%x1f%aI", c["sha"]).split("\x1f")
-		message = g("interpret-trailers", "--trailer", f"{TRAILER}: {it.repo}#{it.number} {c['sha']}", input=c["body"].strip() + "\n")
+		name, mail, date = g("show", "-s", "--format=%an%x1f%ae%x1f%aI", commits[0]["sha"]).split("\x1f")
+		people = {g("show", "-s", "--format=%an <%ae>", c["sha"]) for c in commits} - {f"{name} <{mail}>"}
+		trailers = [f"Co-authored-by: {p}" for p in sorted(people)] + [f"{TRAILER}: {it.repo}#{it.number} {c['sha']}" for c in commits]
+		message = g("interpret-trailers", *(x for t in trailers for x in ("--trailer", t)), input=body.strip() + "\n")
 		return g("commit-tree", tree, "-p", parent, input=message + "\n",
 			env=dict(GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=mail, GIT_AUTHOR_DATE=date))
 
