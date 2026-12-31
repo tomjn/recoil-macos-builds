@@ -575,15 +575,17 @@ def mesa_install(version):
 # --- building -------------------------------------------------------------
 
 def submodules(git, rev):
-	return {l.split("\t", 1)[1] for l in git("ls-tree", "-r", rev).splitlines() if l.startswith("160000 ")}
+	"""(path, commit) of each one."""
+	return {(l.split("\t", 1)[1], l.split()[2]) for l in git("ls-tree", "-r", rev).splitlines() if l.startswith("160000 ")}
 
 
 def apply_plan(git, plan):
 	"""Check the branch out and move it forward to the planned commits."""
 	if git("status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"):
 		raise Stop(f"{git.path} has uncommitted changes")
-	# Git leaves these behind on a switch, and the build picks up any AI it finds. Refuses if one has local changes.
-	for path in sorted(submodules(git, "HEAD") - submodules(git, plan.tip)):
+	# Git leaves the ones the new version lacks behind on a switch, and the build picks up any AI it finds. It also
+	# cannot update one that has swapped a submodule of its own for plain files. Refuses if one has local changes.
+	for path, _ in sorted(submodules(git, "HEAD") - submodules(git, plan.tip)):
 		git("submodule", "deinit", "-q", "--", path)
 	local = "refs/heads/" + plan.branch
 	if git.has(local) and not git.is_ancestor(local, plan.tip):

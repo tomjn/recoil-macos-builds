@@ -300,6 +300,37 @@ class Repo(unittest.TestCase):
 		self.plan("2026.09.03", apply=True)
 		self.assertFalse((self.dir / "AI/Extra").exists())
 
+	def test_switching_when_a_submodule_swaps_its_own_submodule_for_files(self):
+		tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(tmp.cleanup)
+		inner, lib = f"{tmp.name}/inner", f"{tmp.name}/lib"
+		who = ("-c", "user.name=A", "-c", "user.email=a@example.com", "-c", "protocol.file.allow=always")
+		for repo in (inner, lib):
+			self.sh("init", "-q", "-b", "master", repo)
+		(pathlib.Path(inner) / "x").write_text("x\n")
+		self.sh("-C", inner, "add", "x")
+		self.sh("-C", inner, *who, "commit", "-q", "-m", "inner")
+		self.sh("-C", lib, *who, "submodule", "--quiet", "add", inner, "nested")
+		self.sh("-C", lib, *who, "commit", "-q", "-m", "nested submodule")
+		self.sh(*who, "submodule", "--quiet", "add", lib, "lib")
+		self.sh("commit", "-q", "-m", "add a library")
+		self.sh(*who, "submodule", "--quiet", "update", "--init", "--recursive")
+		self.sh("branch", "-f", "macos/release-2026.09.03")
+		self.tag("2026.09.03")
+		self.sh("-C", lib, "rm", "-q", "-f", "nested")
+		(pathlib.Path(lib) / "nested").mkdir()
+		(pathlib.Path(lib) / "nested" / "x").write_text("x\n")
+		self.sh("-C", lib, "add", "nested/x")
+		self.sh("-C", lib, *who, "commit", "-q", "-m", "plain files")
+		self.sh("update-index", "--cacheinfo", f"160000,{self.sh('-C', lib, 'rev-parse', 'HEAD')},lib")
+		self.sh("commit", "-q", "-m", "update the library")
+		self.sh("branch", "macos/integration")
+		self.sh("switch", "-q", "macos/release-2026.09.03")
+		self.sh(*who, "submodule", "--quiet", "update", "--init", "--recursive")
+		self.plan("integration", apply=True)
+		self.sh(*who, "submodule", "--quiet", "update", "--init", "--recursive")
+		self.assertEqual((self.dir / "lib/nested/x").read_text(), "x\n")
+
 	def test_fresh_machine_and_a_release_nobody_listed(self):
 		"""self.dir plays both GitHub repos: upstream and the fork."""
 		self.sh("branch", "macos/integration")
