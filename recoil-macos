@@ -17,6 +17,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 WORK = HERE / "work"
 ENGINE = WORK / "engine"
 PACKAGES = HERE / "packages"
+PULLS = HERE / "pulls.json"
 # Linux-only test programs that cannot compile on macOS. Any other compile failure stops the build.
 EXPECTED_FAILURES = ("test_ThreadPool", "test_Mutex")
 RELEASE = re.compile(r"\d{4}\.\d{2}\.\d{2}")
@@ -137,6 +138,8 @@ class Branch:
 # --- the board and pull requests ------------------------------------------
 
 def gh(*args, input=None):
+	if not shutil.which("gh"):
+		raise Stop("this command needs the GitHub CLI. Install it with: brew install gh && gh auth login --scopes project")
 	r = subprocess.run(["gh", *args], input=input, capture_output=True, text=True)
 	if r.returncode:
 		raise Stop(f"gh {' '.join(args[:3])} failed: {r.stderr.strip()[:600]}")
@@ -205,6 +208,30 @@ def read_board(cfg):
 	return items
 
 
+SAVED = ("title", "decision", "rank", "not_for", "state", "merge", "base", "head", "author", "created")
+
+
+def save_pulls(items, path=PULLS):
+	"""Copy the board to a file, because GitHub does not show a board's items without a login."""
+	rows = [json.dumps(dict(repo=it.repo, number=it.number, needs=" ".join(map(str, it.needs)), only=" ".join(it.only),
+		**{k: getattr(it, k) for k in SAVED})) for it in sorted(items, key=lambda i: (i.repo, i.number))]
+	path.write_text(f'{{"published": "{datetime.date.today()}", "pulls": [\n' + ",\n".join(rows) + "\n]}\n")
+
+
+def load_pulls(path=PULLS):
+	"""The saved board, and the date it was saved."""
+	if not path.exists():
+		raise Stop(f"{path} is missing. Get it with git pull, or if you look after the board, make it with: ./recoil-macos publish")
+	data = json.loads(path.read_text())
+	items = []
+	for row in data["pulls"]:
+		it = Item(**row)
+		for k in SAVED:
+			setattr(it, k, row[k])
+		items.append(it)
+	return items, data["published"]
+
+
 # Board columns the script fills in with version numbers, and the states that put a version there.
 COMPUTED = {
 	"Engines that need it": ("add", "carried", "changed", "conflict", "held", "empty"),
@@ -226,7 +253,7 @@ class Tracker:
 		"""Update everything from GitHub. Returns the versions to work on, by default every one with a branch."""
 		specs = {self.cfg["upstream"]: [f"+refs/heads/master:{self.master}"], self.cfg["fork"]: ["+refs/heads/macos/*:refs/remotes/fork/macos/*"]}
 		for it in self.items:
-			specs[it.repo].append(f"+refs/pull/{it.number}/head:{self.pr_ref(it)}")
+			specs[it.repo].append(f"+{it.head}:{self.pr_ref(it)}")
 		self.git("fetch", "-q", "--no-tags", "origin", *specs[self.cfg["upstream"]])
 		self.git("fetch", "-q", "--no-tags", "fork", *specs[self.cfg["fork"]])
 		versions = wanted or ["integration", *(v for v in self.released() if v not in self.cfg["retired"])]
@@ -247,7 +274,8 @@ class Tracker:
 		return "macos/integration" if version == "integration" else f"macos/release-{version}"
 
 	def find(self, name):
-		"""The local branch or the fork's copy, whichever is further ahead."""
+		"""The local branch or the fork's copy, whichever is further ahead. If they have split, the fork's
+		copy, unless the local one has commits this script did not make."""
 		local, fork = f"refs/heads/{name}", f"refs/remotes/fork/{name}"
 		have = [ref for ref in (local, fork) if self.git.has(ref)]
 		if len(have) < 2:
@@ -256,7 +284,18 @@ class Tracker:
 			return local
 		if self.git.is_ancestor(local, fork):
 			return fork
-		raise Stop(f"{name} has different commits here and on {self.cfg['fork']}. Merge them in {self.git.path} first.")
+		if self.only_ours(name, local, fork):
+			return fork
+		raise Stop(f"{name} has commits made by hand here, and different commits on {self.cfg['fork']}. "
+			f"In {self.git.path}, either merge them:\n\n  git switch {name}\n  git merge fork/{name}\n\n"
+			f"or set yours aside and use the fork's:\n\n  git branch -m {name} {name}-old\n\nThen run the same command again.")
+
+	def only_ours(self, name, local, fork):
+		"""Did this script make every commit that only the local branch has? Then it can make them again."""
+		log = self.git("log", f"--format=%s%x1f%(trailers:key={TRAILER})%x1e", local, "--not", fork, self.master, f"--glob={NS}/tags")
+		made = re.compile(rf"Merge (master|tag '[\d.]+') into {re.escape(name)}")
+		return all(trailer.strip() or made.fullmatch(subject)
+			for subject, _, trailer in (c.strip("\n").partition("\x1f") for c in log.split("\x1e") if c.strip()))
 
 	def upstream_ref(self, version):
 		return self.master if version == "integration" else f"{NS}/tags/{version}"
@@ -482,7 +521,8 @@ def explain(plan, cfg):
 # --- setting up -----------------------------------------------------------
 
 def remote_url(repo):
-	ssh = gh("config", "get", "git_protocol", "-h", "github.com").strip() == "ssh"
+	ssh = shutil.which("gh") and subprocess.run(["gh", "config", "get", "git_protocol", "-h", "github.com"],
+		capture_output=True, text=True).stdout.strip() == "ssh"
 	return f"git@github.com:{repo}.git" if ssh else f"https://github.com/{repo}.git"
 
 
@@ -541,7 +581,12 @@ def apply_plan(git, plan):
 	# Git leaves these behind on a switch, and the build picks up any AI it finds. Refuses if one has local changes.
 	for path in sorted(submodules(git, "HEAD") - submodules(git, plan.tip)):
 		git("submodule", "deinit", "-q", "--", path)
-	if git.has("refs/heads/" + plan.branch):
+	local = "refs/heads/" + plan.branch
+	if git.has(local) and not git.is_ancestor(local, plan.tip):
+		old = f"{plan.branch}-old-{git('rev-parse', '--short=10', local)}"
+		git("branch", "-m", plan.branch, old)
+		print(f"  the fork has a newer {plan.branch}, so your copy is now {old}")
+	if git.has(local):
 		git("switch", "-q", plan.branch)
 	else:
 		git("switch", "-q", "--no-track", "-c", plan.branch, plan.start_sha)
@@ -557,7 +602,7 @@ def step(title, log, command, cwd, env=None, ok=(0,)):
 	return pathlib.Path(log).read_text(errors="replace")
 
 
-def compile_and_package(cfg, git, plan, *, resume, keep, test):
+def compile_and_package(cfg, git, plan, *, resume, keep, test, record):
 	version, root, jobs = plan.version, git.path, os.cpu_count()
 	sdk, mesa = gcc_sdk(), mesa_install(cfg["mesa"])
 	print("  updating submodules", flush=True)
@@ -597,14 +642,15 @@ def compile_and_package(cfg, git, plan, *, resume, keep, test):
 	reported = subprocess.run([str(out / "spring"), "--sync-version"], capture_output=True, text=True).stdout.strip()
 	if version != "integration" and reported != version:
 		raise Stop(f"the packaged engine reports version {reported!r}, expected {version!r}")
-	record = contents(cfg, git, plan, mesa, failures)
-	(dist / f"{out.name}.contents.md").write_text(record)
-	(HERE / "builds").mkdir(exist_ok=True)
-	(HERE / "builds" / f"{version}.md").write_text(record)
+	listing = dist / f"{out.name}.contents.md"
+	listing.write_text(contents(cfg, git, plan, mesa, failures))
+	if record:
+		(HERE / "builds").mkdir(exist_ok=True)
+		shutil.copy(listing, HERE / "builds" / f"{version}.md")
 	if not keep:
 		shutil.rmtree(build)
-	print(f"  package: {out}.7z\n  contents: {HERE / 'builds' / (version + '.md')}")
-	print(f"  the branch is only on this machine, share it with: git -C {root} push fork {plan.branch}")
+	print(f"  package: {out}.7z\n  contents: {listing}")
+	print(f"  source: {plan.branch} in {root}")
 
 
 def contents(cfg, git, plan, mesa, failures):
@@ -664,7 +710,7 @@ def columns(plans):
 def publish(cfg, plans):
 	stuck = [p.version for p in plans if p.merge_conflict]
 	if stuck:
-		raise Stop(f"nothing published, because upstream does not merge cleanly into: {', '.join(stuck)}. Run status for details.")
+		raise Stop(f"saved {PULLS.name}, but not STATUS.md or the board's columns, because upstream does not merge cleanly into: {', '.join(stuck)}. Run status for details.")
 	(HERE / "STATUS.md").write_text(matrix(cfg, plans))
 	info = json.loads(gh("project", "field-list", str(cfg["board"]), "--owner", cfg["owner"], "--format", "json", "-L", "100"))
 	fields = {f["name"]: f["id"] for f in info["fields"]}
@@ -675,7 +721,7 @@ def publish(cfg, plans):
 		graphql("mutation{" + "".join(
 			f'e{i}: updateProjectV2ItemFieldValue(input:{{projectId:"{project}",itemId:"{item}",fieldId:"{field}",value:{{text:{json.dumps(value)}}}}}){{clientMutationId}}'
 			for i, (item, field, value) in enumerate(edits[start:start + batch])) + "}")
-	print(f"\nwrote {HERE / 'STATUS.md'} and changed {len(edits)} values on the board")
+	print(f"\nwrote {PULLS.name} and STATUS.md in {HERE}, and changed {len(edits)} values on the board")
 
 
 def parse_pull(text, cfg):
@@ -726,12 +772,13 @@ def main():
 	p.add_argument("--assemble-only", action="store_true", help="update the branch, do not compile")
 	p.add_argument("--resume", action="store_true", help="continue in an existing build directory")
 	p.add_argument("--keep-build", action="store_true", help="keep the build directory afterwards, about 6 GB")
+	p.add_argument("--record", action="store_true", help="also write builds/<version>.md, for a build you publish")
 	p.add_argument("--no-test", action="store_true", help="skip the unit tests")
 	p = sub.add_parser("add", help="put pull requests on the board")
 	p.add_argument("pulls", nargs="+", help="number, URL or owner/repo#number")
 	p.add_argument("--dry-run", action="store_true")
 	sub.add_parser("suggestions", help="list pull requests people mentioned that are not on the board")
-	sub.add_parser("publish", help="update the board's version columns and STATUS.md")
+	sub.add_parser("publish", help="update pulls.json, STATUS.md and the board's version columns")
 	args = parser.parse_args()
 
 	cfg = tomllib.loads((HERE / "config.toml").read_text())
@@ -740,7 +787,13 @@ def main():
 		if v != "integration" and not RELEASE.fullmatch(v):
 			raise Stop(f"not a version: {v}")
 
-	items = read_board(cfg)
+	if args.command in ("build", "status"):
+		items, date = load_pulls()
+		print(f"using the pull request list published on {date}")
+	else:
+		items = read_board(cfg)
+	if args.command == "publish":
+		save_pulls(items)
 	if args.command == "suggestions":
 		return suggestions(cfg, items)
 	if args.command == "add":
@@ -776,7 +829,7 @@ def main():
 		if plan.blocked:
 			raise Stop(f"{version} is not ready to build." + explain(plan, cfg))
 		if not args.assemble_only:
-			compile_and_package(cfg, git, plan, resume=args.resume, keep=args.keep_build, test=not args.no_test)
+			compile_and_package(cfg, git, plan, resume=args.resume, keep=args.keep_build, test=not args.no_test, record=args.record)
 
 
 if __name__ == "__main__":

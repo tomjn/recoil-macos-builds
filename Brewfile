@@ -29,6 +29,3 @@ brew "vulkan-headers"
 # Packaging
 brew "dylibbundler"
 brew "sevenzip"
-
-# Reading the board and pull requests
-brew "gh"

@@ -5,9 +5,10 @@ Builds the Recoil engine for Apple Silicon, for any released version, with the m
 Most of those fixes are pull requests that have not merged yet. An older engine may need a pull request that a newer one already includes. This repo keeps track of that:
 
 - The [board](https://github.com/users/tomjn/projects/1) lists the pull requests and what we decided about each one.
-- `recoil-macos` compares the board with the engine's git history, applies what is missing and builds the package.
-- `STATUS.md` shows which build needs what. `recoil-macos publish` creates it.
-- `builds/` records what went into the latest build of each version.
+- `pulls.json` is a copy of the board, so you can build without a GitHub account.
+- `recoil-macos` compares that list with the engine's git history, applies what is missing and builds the package.
+- `STATUS.md` shows which build needs what.
+- `builds/` records what went into the latest published build of each version.
 
 These are unofficial test builds. The general macOS branch is [#3271](https://github.com/beyond-all-reason/RecoilEngine/pull/3271).
 
@@ -24,7 +25,9 @@ Open an issue here with a link to it, or mention it on #3271. You do not need ac
 
 Any release on the engine's [releases page](https://github.com/beyond-all-reason/RecoilEngine/releases) works, including ones made after this tool. You can name several versions. Each one is built in turn, and the first failure stops the run.
 
-Finished engines go in `packages/<date>/`. The build also updates the `macos/release-<version>` branch in `work/engine`. It never pushes it, so push it yourself once the build works. Other people's builds start from the pushed branches.
+Finished engines go in `packages/<date>/`, with a list of the pull requests in each one. You do not need to push anything. The source is the `macos/release-<version>` branch in `work/engine`.
+
+Run `git pull` before you build again, to get the latest list of pull requests. If we have changed a branch since your last build, the script uses the new one and keeps your old copy under another name. It stops and asks if your copy has commits you made by hand.
 
 If a pull request conflicts, the script applies everything else, prints the commands to fix it by hand, and stops before compiling. Fix the conflict and run the same command again.
 
@@ -34,12 +37,27 @@ The script checks that the package reports the right version. It does not check 
 
 ## Look after the list
 
+This part is for the people who run the board. Everything except `status` needs the GitHub CLI, and `add` and `publish` need write access to the board:
+
+```sh
+brew install gh
+gh auth login --scopes project
+```
+
 | Command | What it does |
 |---|---|
 | `./recoil-macos status` | Shows what each version needs. Changes nothing. |
 | `./recoil-macos add 4054` | Puts a pull request on the board as Suggested. Takes a number or a URL. |
 | `./recoil-macos suggestions` | Lists pull requests people mentioned that are not on the board. |
-| `./recoil-macos publish` | Updates the board's version columns and `STATUS.md`. |
+| `./recoil-macos publish` | Updates `pulls.json`, `STATUS.md` and the board's version columns. |
+
+`build` and `status` read `pulls.json`, not the board. After you change the board, run `publish`, then commit and push `pulls.json` and `STATUS.md`.
+
+### Publish a build
+
+1. Build it with `--record`, which also writes `builds/<version>.md`.
+2. Check that it works, then push the branch from `work/engine` with `git push fork macos/release-<version>`. Other people's builds start from the pushed branches.
+3. Commit and push `builds/<version>.md`.
 
 ### Columns you fill in
 
@@ -79,8 +97,9 @@ You need an Apple Silicon Mac with [Homebrew](https://brew.sh), the Xcode Comman
 
 ```sh
 brew bundle --no-upgrade
-gh auth login --scopes project
 ```
+
+You do not need a GitHub account.
 
 There are no paths to set. The first run clones the engine into `work/engine`, and the first build makes Mesa in `work/`. Deleting `work` is safe if you have pushed your branches, and the next run makes it again.
 

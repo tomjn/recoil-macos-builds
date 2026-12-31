@@ -5,6 +5,7 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from importlib.machinery import SourceFileLoader
 
 loader = SourceFileLoader("recoil_macos", str(pathlib.Path(__file__).with_name("recoil-macos")))
@@ -39,6 +40,28 @@ class Config(unittest.TestCase):
 	def test_nothing_in_it_is_about_one_machine(self):
 		text = pathlib.Path(__file__).with_name("config.toml").read_text()
 		self.assertNotRegex(text, r'"[~/]')
+
+
+class SavedList(unittest.TestCase):
+	def test_same_after_saving_and_loading(self):
+		it = rm.Item(UP, 5, title='Fix "c" | d', decision="Accepted", rank=2.5, not_for="<=2026.09.03", needs="#3, #4", only="abcdef1, abcdef2")
+		it.state, it.merge, it.base, it.head, it.author, it.created = "MERGED", "a" * 40, "master", "b" * 40, "ann", 1_700_000_000
+		with tempfile.TemporaryDirectory() as tmp:
+			path = pathlib.Path(tmp) / "pulls.json"
+			with self.assertRaisesRegex(rm.Stop, "missing"):
+				rm.load_pulls(path)
+			rm.save_pulls([it, rm.Item(FORK, 1)], path)
+			items, _ = rm.load_pulls(path)
+		for a, b in zip(items, [rm.Item(FORK, 1), it], strict=True):
+			self.assertEqual(vars(a), vars(b))
+
+
+class WithoutGh(unittest.TestCase):
+	def test_clones_over_https_and_says_what_is_missing(self):
+		with mock.patch.object(rm.shutil, "which", return_value=None):
+			self.assertEqual(rm.remote_url(UP), f"https://github.com/{UP}.git")
+			with self.assertRaisesRegex(rm.Stop, "brew install gh"):
+				rm.gh("api")
 
 
 class Repo(unittest.TestCase):
@@ -313,10 +336,42 @@ class Repo(unittest.TestCase):
 		self.sh("switch", "-q", "--detach", fork)
 		theirs = self.commit("pushed by someone else", {"d": "d\n"})
 		self.sh("update-ref", fork, theirs)
+		self.sh("update-ref", f"{rm.NS}/master", "master")
 		with self.assertRaisesRegex(rm.Stop, "different commits"):
 			find()
 		self.sh("branch", "-f", name, theirs + "^")
 		self.assertEqual(find(), fork)
+
+	def test_second_build_after_the_fork_moved(self):
+		"""Someone who only builds has commits this script made. They must not stop the next build."""
+		name, fork = "macos/release-2026.09.03", "refs/remotes/fork/macos/release-2026.09.03"
+		self.sh("update-ref", fork, name)
+		self.pull(1, [{"c": "c\n"}])
+		self.plan("2026.09.03", apply=True)
+		mine = self.sh("rev-parse", name)
+		self.sh("switch", "-q", "--detach", fork)
+		self.sh("update-ref", fork, self.commit("fixed by the maintainer", {"d": "d\n"}))
+		self.sh("switch", "-q", name)
+		plan = self.plan("2026.09.03")
+		self.assertEqual((plan.start, self.sh("rev-parse", name)), (fork, mine))
+		self.plan("2026.09.03", apply=True)
+		self.assertEqual(self.sh("ls-tree", "--name-only", name).split(), ["a", "b", "c", "d"])
+		self.assertEqual(self.sh("rev-parse", f"{name}-old-{mine[:10]}"), mine)
+
+	def test_second_build_after_merging_a_newer_master(self):
+		name, fork = "macos/integration", "refs/remotes/fork/macos/integration"
+		self.sh("branch", name)
+		self.sh("update-ref", fork, name)
+		self.sh("switch", "-q", "--detach", fork)
+		self.sh("update-ref", fork, self.commit("fixed by the maintainer", {"d": "d\n"}))
+		self.sh("switch", "-q", "master")
+		self.commit("upstream work", {"b": "b2\n"})
+		git = rm.Git(self.dir)
+		self.sh("update-ref", f"{rm.NS}/master", "master")
+		tree = self.sh("rev-parse", "master^{tree}")
+		merge = self.sh("commit-tree", tree, "-p", name, "-p", "master", "-m", f"Merge master into {name}")
+		self.sh("branch", "-f", name, merge)
+		self.assertEqual(rm.Tracker(CFG, [], git).find(name), fork)
 
 	def test_refuses_uncommitted_changes(self):
 		self.pull(1, [{"c": "c\n"}])
