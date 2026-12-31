@@ -12,7 +12,7 @@ rm = importlib.util.module_from_spec(importlib.util.spec_from_loader("recoil_mac
 loader.exec_module(rm)
 
 UP, FORK = "up/Engine", "me/Engine"
-CFG = dict(upstream=UP, fork=FORK, upstream_remote="origin", fork_remote="fork", engine="/x")
+CFG = dict(upstream=UP, fork=FORK, retired=["2026.07.04"])
 
 
 class Versions(unittest.TestCase):
@@ -33,6 +33,12 @@ class Versions(unittest.TestCase):
 		for bad in ("other/Engine#3", "hello"):
 			with self.assertRaises(rm.Stop):
 				rm.parse_pull(bad, CFG)
+
+
+class Config(unittest.TestCase):
+	def test_nothing_in_it_is_about_one_machine(self):
+		text = pathlib.Path(__file__).with_name("config.toml").read_text()
+		self.assertNotRegex(text, r'"[~/]')
 
 
 class Repo(unittest.TestCase):
@@ -269,6 +275,48 @@ class Repo(unittest.TestCase):
 		self.assertTrue((self.dir / "AI/Extra/.git").exists())
 		self.plan("2026.09.03", apply=True)
 		self.assertFalse((self.dir / "AI/Extra").exists())
+
+	def test_fresh_machine_and_a_release_nobody_listed(self):
+		"""self.dir plays both GitHub repos: upstream and the fork."""
+		self.sh("branch", "macos/integration")
+		self.sh("branch", "macos/release-2026.07.04")
+		self.pull(1, [{"c": "c\n"}])
+		self.sh("update-ref", "refs/pull/1/head", self.items[0].head)
+		self.sh("tag", "2026.09.03")
+		self.commit("upstream work", {"b": "b2\n"})
+		self.sh("tag", "2027.01.05")
+		tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(tmp.cleanup)
+		clone = pathlib.Path(tmp.name) / "work" / "engine"
+		for _ in range(2):  # the second time it is already there
+			git = rm.engine_clone(CFG, clone, lambda repo: str(self.dir))
+		git("config", "user.name", "Builder")
+		git("config", "user.email", "builder@example.com")
+		tracker = rm.Tracker(CFG, self.items, git)
+		self.assertEqual(tracker.fetch([]), ["integration", "2026.09.03"])
+		self.assertEqual(tracker.fetch(["2027.01.05"]), ["2027.01.05"])
+		plan = tracker.assemble("2027.01.05")
+		self.assertEqual(plan.start, "refs/remotes/fork/macos/release-2026.09.03")
+		rm.apply_plan(git, plan)
+		self.assertEqual(git("ls-tree", "--name-only", "macos/release-2027.01.05").split(), ["a", "b", "c"])
+		self.assertIn("2027.01.05", tracker.fetch([]))
+		with self.assertRaisesRegex(rm.Stop, "could not fetch 2099.01.01"):
+			tracker.fetch(["2099.01.01"])
+
+	def test_uses_whichever_copy_of_a_branch_is_ahead(self):
+		name, fork = "macos/release-2026.09.03", "refs/remotes/fork/macos/release-2026.09.03"
+		find = lambda: rm.Tracker(CFG, [], rm.Git(self.dir)).find(name)
+		self.sh("update-ref", fork, name)
+		self.sh("switch", "-q", name)
+		self.commit("built here", {"c": "c\n"})
+		self.assertEqual(find(), f"refs/heads/{name}")
+		self.sh("switch", "-q", "--detach", fork)
+		theirs = self.commit("pushed by someone else", {"d": "d\n"})
+		self.sh("update-ref", fork, theirs)
+		with self.assertRaisesRegex(rm.Stop, "different commits"):
+			find()
+		self.sh("branch", "-f", name, theirs + "^")
+		self.assertEqual(find(), fork)
 
 	def test_refuses_uncommitted_changes(self):
 		self.pull(1, [{"c": "c\n"}])

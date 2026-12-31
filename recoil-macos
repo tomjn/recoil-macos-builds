@@ -14,6 +14,11 @@ import tempfile
 import tomllib
 
 HERE = pathlib.Path(__file__).resolve().parent
+WORK = HERE / "work"
+ENGINE = WORK / "engine"
+PACKAGES = HERE / "packages"
+# Linux-only test programs that cannot compile on macOS. Any other compile failure stops the build.
+EXPECTED_FAILURES = ("test_ThreadPool", "test_Mutex")
 RELEASE = re.compile(r"\d{4}\.\d{2}\.\d{2}")
 NS = "refs/recoil-macos"
 TRAILER = "Carried-from"
@@ -217,15 +222,23 @@ class Tracker:
 		self.master = f"{NS}/master"
 		self._merged, self._commits = {}, {}
 
-	def fetch(self, versions):
-		ups = [f"+refs/heads/master:{self.master}"]
-		ups += [f"+refs/tags/{v}:{NS}/tags/{v}" for v in versions if v != "integration"]
-		specs = {self.cfg["upstream"]: ups, self.cfg["fork"]: []}
+	def fetch(self, wanted):
+		"""Update everything from GitHub. Returns the versions to work on, by default every one with a branch."""
+		specs = {self.cfg["upstream"]: [f"+refs/heads/master:{self.master}"], self.cfg["fork"]: ["+refs/heads/macos/*:refs/remotes/fork/macos/*"]}
 		for it in self.items:
 			specs[it.repo].append(f"+refs/pull/{it.number}/head:{self.pr_ref(it)}")
-		for repo, remote in ((self.cfg["upstream"], "upstream_remote"), (self.cfg["fork"], "fork_remote")):
-			if specs[repo]:
-				self.git("fetch", "-q", "--no-tags", self.cfg[remote], *specs[repo])
+		self.git("fetch", "-q", "--no-tags", "origin", *specs[self.cfg["upstream"]])
+		self.git("fetch", "-q", "--no-tags", "fork", *specs[self.cfg["fork"]])
+		versions = wanted or ["integration", *(v for v in self.released() if v not in self.cfg["retired"])]
+		for v in versions:
+			if v != "integration" and self.git.raw("fetch", "-q", "--no-tags", "origin", f"+refs/tags/{v}:{NS}/tags/{v}").returncode:
+				raise Stop(f"could not fetch {v}, check that it is on https://github.com/{self.cfg['upstream']}/releases")
+		return versions
+
+	def released(self):
+		"""Engine versions that have a branch here or on the fork, oldest first."""
+		refs = self.git("for-each-ref", "--format=%(refname)", "refs/heads/macos", "refs/remotes/fork/macos").splitlines()
+		return sorted({m[1] for r in refs if (m := re.search(r"/macos/release-(\d{4}\.\d{2}\.\d{2})$", r))}, key=vkey)
 
 	def pr_ref(self, it):
 		return f"{NS}/pr/{it.repo.split('/')[0]}/{it.number}"
@@ -234,10 +247,16 @@ class Tracker:
 		return "macos/integration" if version == "integration" else f"macos/release-{version}"
 
 	def find(self, name):
-		"""The local branch, or the fork's copy on a machine that has never built it."""
-		for ref in (f"refs/heads/{name}", f"refs/remotes/{self.cfg['fork_remote']}/{name}"):
-			if self.git.has(ref):
-				return ref
+		"""The local branch or the fork's copy, whichever is further ahead."""
+		local, fork = f"refs/heads/{name}", f"refs/remotes/fork/{name}"
+		have = [ref for ref in (local, fork) if self.git.has(ref)]
+		if len(have) < 2:
+			return have[0] if have else None
+		if self.git.is_ancestor(fork, local):
+			return local
+		if self.git.is_ancestor(local, fork):
+			return fork
+		raise Stop(f"{name} has different commits here and on {self.cfg['fork']}. Merge them in {self.git.path} first.")
 
 	def upstream_ref(self, version):
 		return self.master if version == "integration" else f"{NS}/tags/{version}"
@@ -249,10 +268,7 @@ class Tracker:
 		if own:
 			return own
 		tag = self.upstream_ref(version)
-		refs = self.git("for-each-ref", "--format=%(refname)", "refs/heads/macos",
-			f"refs/remotes/{self.cfg['fork_remote']}/macos").splitlines()
-		older = {m[1] for r in refs if (m := re.search(r"/macos/release-(\d{4}\.\d{2}\.\d{2})$", r))}
-		names = [self.branch_name(v) for v in sorted(older, key=vkey, reverse=True) if vkey(v) < vkey(version)]
+		names = [self.branch_name(v) for v in reversed(self.released()) if vkey(v) < vkey(version)]
 		for name in [*names, "macos/integration"]:
 			ref = self.find(name)
 			# A branch holding upstream commits newer than the tag would leak them into the build.
@@ -460,7 +476,56 @@ def explain(plan, cfg):
 		lines.append("# fix the conflicts and commit after each one")
 	if not lines:
 		return ""
-	return "\nIn " + str(pathlib.Path(cfg["engine"]).expanduser()) + ":\n\n" + "\n".join("  " + l for l in lines) + "\n\nThen run the same command again."
+	return f"\nIn {ENGINE}:\n\n" + "\n".join("  " + l for l in lines) + "\n\nThen run the same command again."
+
+
+# --- setting up -----------------------------------------------------------
+
+def remote_url(repo):
+	ssh = gh("config", "get", "git_protocol", "-h", "github.com").strip() == "ssh"
+	return f"git@github.com:{repo}.git" if ssh else f"https://github.com/{repo}.git"
+
+
+def engine_clone(cfg, path=ENGINE, url=remote_url):
+	"""The engine clone, made on first use."""
+	if not (path / ".git").exists():
+		print(f"cloning the engine into {path}, once", flush=True)
+		path.parent.mkdir(parents=True, exist_ok=True)
+		Git(path.parent)("clone", "-q", url(cfg["upstream"]), str(path))
+	git = Git(path)
+	if "fork" not in git("remote").splitlines():
+		git("remote", "add", "fork", url(cfg["fork"]))
+	return git
+
+
+def check_tools():
+	env = dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1")
+	r = subprocess.run(["brew", "bundle", "check", "--no-upgrade", "--verbose", f"--file={HERE / 'Brewfile'}"],
+		env=env, capture_output=True, text=True)
+	if r.returncode:
+		missing = re.findall(r"^→ (.+?) needs to be", r.stdout, re.M)
+		raise Stop(f"missing from Homebrew: {', '.join(missing) or r.stderr.strip()}. Install with:\n\n  brew bundle --no-upgrade --file={HERE / 'Brewfile'}")
+
+
+def gcc_sdk():
+	"""The macOS SDK Homebrew's GCC was built against. It cannot parse the headers of every newer one."""
+	r = subprocess.run(["/opt/homebrew/bin/g++-16", "-v"], capture_output=True, text=True)
+	m = re.search(r"--with-sysroot=(\S+)", r.stderr)
+	if not m or not pathlib.Path(m[1]).is_dir():
+		raise Stop(f"the macOS SDK that GCC needs is not at {m[1] if m else 'a known place'}. Install the Command Line Tools with: xcode-select --install")
+	return m[1]
+
+
+def mesa_install(version):
+	"""Mesa's install folder, built on first use."""
+	prefix = WORK / f"mesa-{version}"
+	# The build installs KosmicKrisp last.
+	if not (prefix / "lib" / "libvulkan_kosmickrisp.dylib").exists() or len(list(prefix.glob("lib/libgallium-*.dylib"))) != 1:
+		source = WORK / f"mesa-{version}-build"
+		source.mkdir(parents=True, exist_ok=True)
+		step(f"building Mesa {version}, once", WORK / f"mesa-{version}.log", ["bash", HERE / "make-mesa.sh", source, prefix, version], HERE)
+		shutil.rmtree(source)
+	return prefix
 
 
 # --- building -------------------------------------------------------------
@@ -493,10 +558,8 @@ def step(title, log, command, cwd, env=None, ok=(0,)):
 
 
 def compile_and_package(cfg, git, plan, *, resume, keep, test):
-	version, root = plan.version, git.path
-	mesa = pathlib.Path(cfg["mesa"]).expanduser()
-	if len(list(mesa.glob("lib/libgallium-*.dylib"))) != 1:
-		raise Stop(f"no Mesa at {mesa}")
+	version, root, jobs = plan.version, git.path, os.cpu_count()
+	sdk, mesa = gcc_sdk(), mesa_install(cfg["mesa"])
 	print("  updating submodules", flush=True)
 	git("submodule", "update", "--init", "--recursive")
 	stray = git("status", "--porcelain", "--", "AI/Skirmish")
@@ -505,7 +568,7 @@ def compile_and_package(cfg, git, plan, *, resume, keep, test):
 	build = root / f"build-{version}"
 	if build.exists() and not resume:
 		raise Stop(f"{build} is left over from an earlier build. Delete it, or continue it with --resume")
-	dist = root / "dist" / datetime.date.today().isoformat()
+	dist = PACKAGES / datetime.date.today().isoformat()
 	dist.mkdir(parents=True, exist_ok=True)
 	label = git("describe", "--tags", "--always", "--abbrev=7") if version == "integration" else version
 	out = dist / f"recoil_{label}_arm64-macos"
@@ -513,18 +576,18 @@ def compile_and_package(cfg, git, plan, *, resume, keep, test):
 	env = dict(os.environ, CCACHE_BASEDIR=str(root), CCACHE_NOHASHDIR="1")
 	brew = "/opt/homebrew"
 	step("configuring", log("configure"), ["cmake", "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
-		f"-DCMAKE_C_COMPILER={brew}/bin/gcc-16", f"-DCMAKE_CXX_COMPILER={brew}/bin/g++-16", f"-DCMAKE_OSX_SYSROOT={cfg['sysroot']}",
+		f"-DCMAKE_C_COMPILER={brew}/bin/gcc-16", f"-DCMAKE_CXX_COMPILER={brew}/bin/g++-16", f"-DCMAKE_OSX_SYSROOT={sdk}",
 		f"-DOPENAL_INCLUDE_DIR={brew}/opt/openal-soft/include/AL", f"-DOPENAL_LIBRARY={brew}/opt/openal-soft/lib/libopenal.dylib",
 		"-DCMAKE_C_COMPILER_LAUNCHER=ccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
 		*([] if version == "integration" else [f"-DVERSION_OVERRIDE={version}"])], root, env)
-	text = step("compiling", log("compile"), ["ninja", "-C", build, "-k", "0", "-j", cfg["jobs"]], root, env, ok=(0, 1))
+	text = step("compiling", log("compile"), ["ninja", "-C", build, "-k", "0", "-j", jobs], root, env, ok=(0, 1))
 	failed = re.findall(r"^FAILED: (?:\[code=\d+\] )?(\S+)", text, re.M)
-	bad = [f for f in failed if not any(f"/{name}.dir/" in f for name in cfg["expected_compile_failures"])]
+	bad = [f for f in failed if not any(f"/{name}.dir/" in f for name in EXPECTED_FAILURES)]
 	if bad or ("ninja: build stopped" in text and not failed):
 		raise Stop("compiling failed: " + ", ".join(bad or ["no target named"]) + f", see {log('compile')}")
 	failures = None
 	if test:
-		text = step("running the tests", log("test"), ["ctest", "--test-dir", build, "-j", cfg["jobs"]], root, env, ok=(0, 8))
+		text = step("running the tests", log("test"), ["ctest", "--test-dir", build, "-j", jobs], root, env, ok=(0, 8))
 		failures = re.findall(r"^\s+\d+ - (\S+) \((.+)\)$", text, re.M)
 		print("  tests: " + (", ".join(f"{n} {w.lower()}" for n, w in failures) if failures else "all passed"))
 	if out.exists():
@@ -541,7 +604,7 @@ def compile_and_package(cfg, git, plan, *, resume, keep, test):
 	if not keep:
 		shutil.rmtree(build)
 	print(f"  package: {out}.7z\n  contents: {HERE / 'builds' / (version + '.md')}")
-	print(f"  the branch is local only, share it with: git push {cfg['fork_remote']} {plan.branch}")
+	print(f"  the branch is only on this machine, share it with: git -C {root} push fork {plan.branch}")
 
 
 def contents(cfg, git, plan, mesa, failures):
@@ -633,7 +696,7 @@ def suggestions(cfg, items):
 	texts = json.loads(gh("api", "--paginate", "--slurp",
 		f"repos/{cfg['upstream']}/issues/{cfg['suggestions_pr']}/comments?per_page=100&since={cfg['suggestions_since']}T00:00:00Z"))
 	texts = [(c["user"]["login"], c["html_url"], c["body"]) for page in texts for c in page if c["created_at"] >= cfg["suggestions_since"]]
-	issues = json.loads(gh("issue", "list", "--repo", f"{cfg['owner']}/{HERE.name}", "--json", "author,url,body", "-L", "200"))
+	issues = json.loads(gh("issue", "list", "--repo", cfg["suggestions_repo"], "--json", "author,url,body", "-L", "200"))
 	texts += [(i["author"]["login"], i["url"], i["body"]) for i in issues]
 	found = {}
 	for who, where, body in texts:
@@ -672,9 +735,8 @@ def main():
 	args = parser.parse_args()
 
 	cfg = tomllib.loads((HERE / "config.toml").read_text())
-	git = Git(cfg["engine"])
-	versions = getattr(args, "versions", None) or cfg["versions"]
-	for v in versions:
+	wanted = getattr(args, "versions", [])
+	for v in wanted:
 		if v != "integration" and not RELEASE.fullmatch(v):
 			raise Stop(f"not a version: {v}")
 
@@ -693,8 +755,11 @@ def main():
 				gh("project", "item-add", str(cfg["board"]), "--owner", cfg["owner"], "--url", f"https://github.com/{it.repo}/pull/{it.number}")
 		return
 
+	if args.command == "build" and not (args.dry_run or args.assemble_only):
+		check_tools()
+	git = engine_clone(cfg)
 	tracker = Tracker(cfg, items, git)
-	tracker.fetch(versions)
+	versions = tracker.fetch(wanted)
 	if args.command in ("status", "publish") or args.dry_run:
 		with git.scratch():
 			plans = [tracker.assemble(v) for v in versions]

@@ -3,23 +3,23 @@
 # KosmicKrisp, at a fixed version and without patches.
 #
 # By Leon Seemann, from installer/Mac/make-mesa.sh at 55a7c5e9ba in
-# https://github.com/leonseemann/RecoilEngine. Changed here to default to the
-# version we ship and to leave out his patch step.
+# https://github.com/leonseemann/RecoilEngine. Changed here to take the version
+# as an argument and to leave out his patch step.
 #
-# The version is pinned on purpose: KosmicKrisp from Mesa 26.3 on unrolls every
-# draw whose fragment shader has flat inputs unless the engine asks for
-# first-vertex provoking, so the engine and Mesa have to move together.
+# recoil-macos runs this with the version in config.toml. It is pinned on
+# purpose: KosmicKrisp from Mesa 26.3 on unrolls every draw whose fragment shader
+# has flat inputs unless the engine asks for first-vertex provoking, so the
+# engine and Mesa have to move together.
 #
-# Usage: make-mesa.sh <work dir> <install prefix>
+# Usage: make-mesa.sh <work dir> <install prefix> <Mesa version>
 # Env:
-#   MESA_VERSION   default: 26.3.2
-#   MOLTENVK_DIR   default: $(brew --prefix molten-vk), only its headers are used
+#   MOLTENVK_DIR  default: $(brew --prefix molten-vk), only its headers are used
 #   LLVM_PREFIX    default: $(brew --prefix llvm), for KosmicKrisp's kernels
 set -euo pipefail
 
 WORK_DIR="$(mkdir -p "$1" && cd "$1" && pwd)"
 PREFIX="$(mkdir -p "$2" && cd "$2" && pwd)"
-MESA_VERSION="${MESA_VERSION:-26.3.2}"
+MESA_VERSION="$3"
 MOLTENVK_DIR="${MOLTENVK_DIR:-$(brew --prefix molten-vk)}"
 LLVM_PREFIX="${LLVM_PREFIX:-$(brew --prefix llvm)}"
 MESA_SRC="$WORK_DIR/mesa-$MESA_VERSION"

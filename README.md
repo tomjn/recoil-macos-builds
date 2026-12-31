@@ -22,9 +22,9 @@ Open an issue here with a link to it, or mention it on #3271. You do not need ac
 ./recoil-macos build 2026.11.13             # apply, compile, test and package
 ```
 
-You can name several versions. Each one is built in turn, and the first failure stops the run.
+Any release on the engine's [releases page](https://github.com/beyond-all-reason/RecoilEngine/releases) works, including ones made after this tool. You can name several versions. Each one is built in turn, and the first failure stops the run.
 
-Packages go in `dist/<date>/` inside the engine clone. The build updates `macos/release-<version>` in that clone and never pushes it.
+Finished engines go in `packages/<date>/`. The build also updates the `macos/release-<version>` branch in `work/engine`. It never pushes it, so push it yourself once the build works. Other people's builds start from the pushed branches.
 
 If a pull request conflicts, the script applies everything else, prints the commands to fix it by hand, and stops before compiling. Fix the conflict and run the same command again.
 
@@ -53,7 +53,7 @@ The script checks that the package reports the right version. It does not check 
 
 ### Columns the script fills in
 
-Run `./recoil-macos publish` to refresh these. It covers the versions listed in `config.toml`.
+Run `./recoil-macos publish` to refresh these. It covers integration and every version that has a `macos/release-<version>` branch, so a new version appears after its first build. To drop an old one, add it to `retired` in `config.toml`.
 
 | Column | Meaning |
 |---|---|
@@ -69,22 +69,22 @@ A pull request on `tomjn/RecoilEngine` that targets `macos/release-2026.09.03` i
 The engine needs OpenGL 4.6 and macOS stops at 4.1. So each package includes Mesa, which turns the engine's OpenGL into Metal: Zink translates OpenGL to Vulkan, and KosmicKrisp runs Vulkan on Metal.
 
 - The engine code that loads Mesa and puts frames on screen is `rts/Rendering/GL/MacEGLBridge.cpp`. It comes from [#3538](https://github.com/beyond-all-reason/RecoilEngine/pull/3538) by Leon Seemann.
-- Mesa is version 26.3.2 without patches, built by `make-mesa.sh`, which is also Leon's. The build copies it into the package's `mesa/` folder.
+- Mesa has no patches. It is built by `make-mesa.sh`, which is also Leon's, and copied into the package's `mesa/` folder.
 
-Mesa is not on the board, because it is a separate project. `config.toml` says which copy to use, and each file in `builds/` records its version. Do not use 26.2.5, which leaks memory while loading.
+Mesa is not on the board, because it is a separate project. To change its version, edit `mesa` in `config.toml`, and the next build makes the new one. Each file in `builds/` records the version used. Do not use 26.2.5, which leaks memory while loading.
 
 ## Set up
 
-You need an Apple Silicon Mac, a RecoilEngine clone with the upstream and fork remotes, and the tools described in `coding-agents/MACOS_BUILD.md` on `macos/integration`. You also need `dylibbundler`, `7zz`, Python 3.11 or newer, and `gh` signed in with the `project` scope.
-
-Build Mesa once, before the first engine build:
+You need an Apple Silicon Mac with [Homebrew](https://brew.sh), the Xcode Command Line Tools and Python 3.11 or newer. Then:
 
 ```sh
-brew install meson ninja cmake bison llvm libclc spirv-tools spirv-llvm-translator molten-vk vulkan-loader vulkan-headers
-./make-mesa.sh ~/dev/mesa-work/work-26.3.2 ~/dev/mesa-install-26.3.2
+brew bundle --no-upgrade
+gh auth login --scopes project
 ```
 
-Set the paths in `config.toml`. A build directory was 6.2 GB for 2026.11.08. It is deleted once the package is made, unless you pass `--keep-build`.
+There are no paths to set. The first run clones the engine into `work/engine`, and the first build makes Mesa in `work/`. Deleting `work` is safe if you have pushed your branches, and the next run makes it again.
+
+A build used 6.2 GB of disk for 2026.11.08. That space is freed once the package is made, unless you pass `--keep-build`.
 
 Run the tests with `python3 -m unittest`.
 

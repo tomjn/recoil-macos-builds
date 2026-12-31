@@ -1,23 +1,19 @@
-# Where things are. Edit the paths if you build on another machine.
-engine = "~/dev/RecoilEngine-macos"      # RecoilEngine clone the builds are made in
-mesa = "~/dev/mesa-install-26.3.2"       # see coding-agents/MACOS_BUILD.md in the clone
-upstream = "beyond-all-reason/RecoilEngine"
-upstream_remote = "origin"
-fork = "tomjn/RecoilEngine"
-fork_remote = "fork"
+# Facts about the project. Nothing here depends on whose machine it is.
 
-# The board
+upstream = "beyond-all-reason/RecoilEngine"
+fork = "tomjn/RecoilEngine"   # has the macos/integration and macos/release-<version> branches
+
+# The board, https://github.com/users/<owner>/projects/<board>
 owner = "tomjn"
 board = 1
 
-# Versions shown by `status` when none are named
-versions = ["integration", "2026.07.04", "2026.09.02", "2026.09.03", "2026.11.08"]
+# Built from source on first use
+mesa = "26.3.3"
 
-# `suggestions` reads comments here made on or after the date
+# Versions that have a branch but are no longer maintained. `status` and `publish` leave them out.
+retired = ["2026.09.01"]
+
+# `suggestions` reads the issues in this repo, and comments on this pull request made on or after the date
+suggestions_repo = "tomjn/recoil-macos-builds"
 suggestions_pr = 3271
 suggestions_since = "2026-12-28"
-
-jobs = 8
-sysroot = "/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk"
-# Linux-only test programs that cannot compile on macOS. Any other compile failure stops the build.
-expected_compile_failures = ["test_ThreadPool", "test_Mutex"]
