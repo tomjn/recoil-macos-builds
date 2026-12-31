@@ -165,6 +165,12 @@ class Repo(unittest.TestCase):
 		self.assertEqual(self.sh("ls-tree", "--name-only", plan.branch).split(), ["a", "b", "c"])
 		self.assertIn("git cherry-pick -x", rm.explain(plan, CFG))
 
+	def test_conflict_names_a_file_the_version_does_not_have(self):
+		self.commit("add a renderer", {"new": "1\n"})
+		self.pull(1, [{"new": "2\n"}])
+		plan = self.plan("2026.09.03")
+		self.assertEqual([(state, detail) for _, state, detail in plan.rows], [("conflict", "new")])
+
 	def test_hand_fixed_conflict_counts_as_carried(self):
 		it = self.pull(1, [{"a": "1\nTWO\n3\n"}])
 		self.sh("switch", "-q", "macos/release-2026.09.03")

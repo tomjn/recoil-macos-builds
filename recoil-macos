@@ -97,11 +97,11 @@ class Git:
 
 	def merge(self, ours, theirs, base=None):
 		"""Merge without touching files. Returns (tree, conflicting files)."""
-		r = self.raw("merge-tree", "--write-tree", *([f"--merge-base={base}"] if base else []), ours, theirs)
+		r = self.raw("merge-tree", "--write-tree", "--name-only", "--no-messages", *([f"--merge-base={base}"] if base else []), ours, theirs)
 		if r.returncode > 1 or not r.stdout:
 			raise Stop(f"git merge-tree failed: {r.stderr.strip()[:600]}")
-		files = sorted({l.rsplit(" in ", 1)[-1] for l in r.stdout.splitlines() if l.startswith("CONFLICT")})
-		return (None, files or ["unknown file"]) if r.returncode else (r.stdout.split()[0], [])
+		tree, *files = r.stdout.splitlines()
+		return (None, files or ["unknown file"]) if r.returncode else (tree, [])
 
 
 # --- what a branch already carries ----------------------------------------
