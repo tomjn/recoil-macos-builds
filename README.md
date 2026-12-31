@@ -64,9 +64,25 @@ Run `./recoil-macos publish` to refresh these. It covers the versions listed in 
 
 A pull request on `tomjn/RecoilEngine` that targets `macos/release-2026.09.03` is a backport, and only goes into 2026.09.03. When you accept a backport, set Not for on the original so the version does not get both.
 
+## How it draws on macOS
+
+The engine needs OpenGL 4.6 and macOS stops at 4.1. So each package includes Mesa, which turns the engine's OpenGL into Metal: Zink translates OpenGL to Vulkan, and KosmicKrisp runs Vulkan on Metal.
+
+- The engine code that loads Mesa and puts frames on screen is `rts/Rendering/GL/MacEGLBridge.cpp`. It comes from [#3538](https://github.com/beyond-all-reason/RecoilEngine/pull/3538) by Leon Seemann.
+- Mesa is version 26.3.2 without patches, built by `make-mesa.sh`, which is also Leon's. The build copies it into the package's `mesa/` folder.
+
+Mesa is not on the board, because it is a separate project. `config.toml` says which copy to use, and each file in `builds/` records its version. Do not use 26.2.5, which leaks memory while loading.
+
 ## Set up
 
-You need an Apple Silicon Mac, a RecoilEngine clone with the upstream and fork remotes, and the tools and Mesa build described in `coding-agents/MACOS_BUILD.md` on `macos/integration`. You also need `dylibbundler`, `7zz`, Python 3.11 or newer, and `gh` signed in with the `project` scope.
+You need an Apple Silicon Mac, a RecoilEngine clone with the upstream and fork remotes, and the tools described in `coding-agents/MACOS_BUILD.md` on `macos/integration`. You also need `dylibbundler`, `7zz`, Python 3.11 or newer, and `gh` signed in with the `project` scope.
+
+Build Mesa once, before the first engine build:
+
+```sh
+brew install meson ninja cmake bison llvm libclc spirv-tools spirv-llvm-translator molten-vk vulkan-loader vulkan-headers
+./make-mesa.sh ~/dev/mesa-work/work-26.3.2 ~/dev/mesa-install-26.3.2
+```
 
 Set the paths in `config.toml`. A build directory was 6.2 GB for 2026.11.08. It is deleted once the package is made, unless you pass `--keep-build`.
 
