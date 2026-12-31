@@ -21,7 +21,8 @@ class Versions(unittest.TestCase):
 		for version, rule, want in (
 				("2026.09.03", "", False), ("2026.09.03", "2026.09.03", True), ("2026.09.03", "<=2026.09.03", True),
 				("2026.11.08", "<=2026.09.03", False), ("2026.11.08", "2026.07.04, >2026.09.03", True),
-				("integration", ">=2026.01.01", False), ("integration", "integration", True)):
+				("integration", ">=2026.01.01", False), ("integration", "integration", True),
+				("2026.09.03", "releases", True), ("integration", "releases", False), ("integration", "releases, integration", True)):
 			self.assertEqual(rm.excluded(version, rule), want, (version, rule))
 		with self.assertRaises(rm.Stop):
 			rm.excluded("2026.09.03", "old ones")

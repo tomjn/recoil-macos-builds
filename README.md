@@ -65,7 +65,7 @@ gh auth login --scopes project
 |---|---|
 | Decision | Only Accepted pull requests go into builds. |
 | Rank | Lower numbers are applied first. |
-| Not for | Versions that must not get it, such as `2026.09.03` or `<=2026.09.03`. |
+| Not for | Versions that must not get it, such as `2026.09.03` or `<=2026.09.03`. `releases` means every version except integration. |
 | Needs first | Pull requests that have to go in before it. |
 | Only commits | Take these commits and leave the rest. |
 

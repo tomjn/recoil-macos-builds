@@ -36,10 +36,14 @@ def vkey(version):
 
 
 def excluded(version, rule):
-	"""Does a "Not for" rule such as "2026.09.03, <=2026.07.04, integration" cover this version?"""
+	"""Does a "Not for" rule such as "2026.09.03, <=2026.07.04, integration" cover this version? "releases" is all but integration."""
 	for term in re.split(r"[,\s]+", rule.strip()):
 		m = re.fullmatch(r"(<=|>=|<|>)?(\d{4}\.\d{2}\.\d{2}|integration)", term)
 		if not term:
+			continue
+		if term == "releases":
+			if version != "integration":
+				return True
 			continue
 		if not m or (m[1] and m[2] == "integration"):
 			raise Stop(f'cannot read "Not for" rule: {term!r}')
