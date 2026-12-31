@@ -200,7 +200,13 @@ def read_board(cfg):
 	return items
 
 
-COMPUTED = ("To add", "Carried", "Already in", "Check")
+# Board columns the script fills in with version numbers, and the states that put a version there.
+COMPUTED = {
+	"Engines that need it": ("add", "carried", "changed", "conflict", "held", "empty"),
+	"Still to add": ("add", "conflict", "held"),
+	"Engines that already have it": ("in",),
+	"Needs attention": ("conflict", "held", "changed", "empty"),
+}
 
 
 # --- planning -------------------------------------------------------------
@@ -580,20 +586,27 @@ def matrix(cfg, plans):
 	return "\n".join(lines)
 
 
-def publish(cfg, plans):
-	(HERE / "STATUS.md").write_text(matrix(cfg, plans))
-	groups = {"To add": ("add",), "Carried": ("carried", "changed"), "Already in": ("in",), "Check": ("conflict", "held", "changed", "empty")}
+def columns(plans):
+	"""The text for each computed column of each pull request."""
 	want = {}
 	for p in plans:
 		for it, state, _ in p.rows:
-			for field, states in groups.items():
+			for field, states in COMPUTED.items():
 				want.setdefault((it, field), [])
 				if state in states:
 					want[it, field].append(p.version)
+	return {key: ", ".join(versions) for key, versions in want.items()}
+
+
+def publish(cfg, plans):
+	stuck = [p.version for p in plans if p.merge_conflict]
+	if stuck:
+		raise Stop(f"nothing published, because upstream does not merge cleanly into: {', '.join(stuck)}. Run status for details.")
+	(HERE / "STATUS.md").write_text(matrix(cfg, plans))
 	info = json.loads(gh("project", "field-list", str(cfg["board"]), "--owner", cfg["owner"], "--format", "json", "-L", "100"))
 	fields = {f["name"]: f["id"] for f in info["fields"]}
 	project = json.loads(gh("project", "view", str(cfg["board"]), "--owner", cfg["owner"], "--format", "json"))["id"]
-	edits = [(it.id, fields[f], ", ".join(v)) for (it, f), v in want.items() if it.published.get(f, "") != ", ".join(v)]
+	edits = [(it.id, fields[f], text) for (it, f), text in columns(plans).items() if it.published.get(f, "") != text]
 	batch = 10  # GitHub refused 40 in one request with "Resource limits for this query exceeded"
 	for start in range(0, len(edits), batch):
 		graphql("mutation{" + "".join(

@@ -51,7 +51,16 @@ The script checks that the package reports the right version. It does not check 
 | Needs first | Pull requests that have to go in before it. |
 | Only commits | Take these commits and leave the rest. |
 
-The script fills in To add, Carried, Already in and Check.
+### Columns the script fills in
+
+Run `./recoil-macos publish` to refresh these. It covers the versions listed in `config.toml`.
+
+| Column | Meaning |
+|---|---|
+| Engines that need it | Versions whose macOS build has to include it. |
+| Still to add | Of those, the ones whose branch does not have it yet. |
+| Engines that already have it | Versions whose official release includes it. |
+| Needs attention | Versions where it conflicts, or where it has changed since we took it. |
 
 A pull request on `tomjn/RecoilEngine` that targets `macos/release-2026.09.03` is a backport, and only goes into 2026.09.03. When you accept a backport, set Not for on the original so the version does not get both.
 
@@ -62,3 +71,7 @@ You need an Apple Silicon Mac, a RecoilEngine clone with the upstream and fork r
 Set the paths in `config.toml`. A build directory was 6.2 GB for 2026.11.08. It is deleted once the package is made, unless you pass `--keep-build`.
 
 Run the tests with `python3 -m unittest`.
+
+## Licence
+
+[GPL v2](LICENSE).

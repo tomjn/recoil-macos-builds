@@ -112,6 +112,14 @@ class Repo(unittest.TestCase):
 		self.assertEqual(self.states, {1: "in"})
 		self.assertEqual(plan.start, "refs/heads/macos/release-2026.09.03")
 
+	def test_board_columns(self):
+		it = self.pull(1, [{"c": "c\n"}])
+		it.state, it.merge = "MERGED", self.commit("Fix c (#1)", {"c": "c\n"})
+		self.tag("2026.11.08")
+		text = {field: value for (_, field), value in rm.columns([self.plan("2026.09.03"), self.plan("2026.11.08")]).items()}
+		self.assertEqual(text, {"Engines that need it": "2026.09.03", "Still to add": "2026.09.03",
+			"Engines that already have it": "2026.11.08", "Needs attention": ""})
+
 	def test_upstream_backport_has_another_hash(self):
 		it = self.pull(1, [{"c": "c\n"}])
 		self.sh("switch", "-q", "--detach", "master")
