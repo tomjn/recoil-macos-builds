@@ -153,7 +153,7 @@ class Item:
 		self.needs = [int(n) for n in re.findall(r"\d+", kw.get("needs", ""))]
 		self.only = re.findall(r"[0-9a-f]{7,40}", kw.get("only", ""))
 		self.notes = kw.get("notes", "")
-		self.state, self.merge, self.base, self.head, self.author = "OPEN", None, None, None, ""
+		self.state, self.merge, self.base, self.head, self.author, self.created = "OPEN", None, None, None, "", 0
 		self.published = kw.get("published", {})
 
 	def name(self, cfg):
@@ -171,7 +171,7 @@ def pull_details(items):
 		query = "".join(
 			f'p{i}: repository(owner:"{it.repo.split("/")[0]}",name:"{it.repo.split("/")[1]}")'
 			f"{{issueOrPullRequest(number:{it.number}){{... on PullRequest"
-			"{title state baseRefName headRefOid author{login} mergeCommit{oid}}}}" for i, it in enumerate(part))
+			"{title state createdAt baseRefName headRefOid author{login} mergeCommit{oid}}}}" for i, it in enumerate(part))
 		data = graphql("{" + query + "}")
 		for i, it in enumerate(part):
 			pr = (data[f"p{i}"] or {}).get("issueOrPullRequest")
@@ -180,6 +180,7 @@ def pull_details(items):
 				continue
 			it.title, it.state, it.base, it.head = pr["title"], pr["state"], pr["baseRefName"], pr["headRefOid"]
 			it.author = (pr["author"] or {}).get("login", "ghost")
+			it.created = int(datetime.datetime.fromisoformat(pr["createdAt"]).timestamp())
 			it.merge = (pr["mergeCommit"] or {}).get("oid") if pr["state"] == "MERGED" else None
 	return wrong
 
@@ -254,17 +255,20 @@ class Tracker:
 		raise Stop(f"no branch to start {version} from: every one has upstream commits that {version} lacks")
 
 	def merged_numbers(self, ref):
-		"""Upstream pull requests in a ref by their squash subject, which also finds backports."""
+		"""Newest commit time for each "(#123)" at the end of a subject in a ref, which also finds backports."""
 		if ref not in self._merged:
-			self._merged[ref] = {int(m[1]) for s in self.git("log", "--format=%s", ref).splitlines()
-				if (m := re.search(r"\(#(\d+)\)$", s))}
+			seen = self._merged[ref] = {}
+			for line in self.git("log", "--format=%ct %s", ref).splitlines():
+				if m := re.match(r"(\d+) .*\(#(\d+)\)$", line):
+					seen[int(m[2])] = max(int(m[1]), seen.get(int(m[2]), 0))
 		return self._merged[ref]
 
 	def in_upstream(self, it, version):
 		if it.repo != self.cfg["upstream"] or it.state != "MERGED":
 			return False
 		ref = self.upstream_ref(version)
-		return it.number in self.merged_numbers(ref) or bool(it.merge and self.git.has(it.merge) and self.git.is_ancestor(it.merge, ref))
+		# Old Spring commits end in bug tracker numbers that look the same, so the commit must be newer than the pull request.
+		return self.merged_numbers(ref).get(it.number, -1) >= it.created or bool(it.merge and self.git.has(it.merge) and self.git.is_ancestor(it.merge, ref))
 
 	def sources(self, it):
 		"""The lists of commits that would each count as having this pull request, best first."""

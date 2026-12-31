@@ -122,6 +122,18 @@ class Repo(unittest.TestCase):
 		self.plan("2026.09.04")
 		self.assertEqual(self.states, {1: "in"})
 
+	def test_old_bug_tracker_number_is_not_a_pull_request(self):
+		self.commit("fix a crash (#1)", {"b": "2013\n"})
+		self.tag("2026.11.08")
+		it = self.pull(1, [{"c": "c\n"}])
+		it.created = self.clock
+		it.state, it.merge = "MERGED", self.commit("Fix c (#1)", {"c": "c\n"})
+		self.plan("2026.11.08")
+		self.assertEqual(self.states, {1: "add"})
+		self.tag("2026.11.09")
+		self.plan("2026.11.09")
+		self.assertEqual(self.states, {1: "in"})
+
 	def test_new_version_keeps_release_only_commits(self):
 		self.sh("switch", "-q", "macos/release-2026.09.03")
 		self.commit("only for releases", {"only": "x\n"})
