@@ -273,6 +273,24 @@ class Repo(unittest.TestCase):
 		self.assertFalse(self.plan("2026.09.03").blocked)
 		self.assertEqual([it.number for it in rm.Tracker(CFG, self.items, None).ordered()], [2, 1])
 
+	def test_needs_one_that_went_in_as_one_commit(self):
+		first = self.pull(1, [{"a": "1\nTWO\n3\n"}, {"c": "c\n"}])
+		self.commit("upstream changes the same line", {"a": "1\ntwo\n3\n"})
+		self.sh("branch", "macos/integration")
+		self.sh("switch", "-q", "--detach", first.head)
+		self.sh("merge", "-q", "-s", "ours", "--no-commit", "master")
+		(self.dir / "a").write_text("1\nTWO two\n3\n")
+		self.sh("commit", "-q", "-a", "-m", "Merge master")
+		first.head = self.sh("rev-parse", "HEAD")
+		self.sh("update-ref", f"{rm.NS}/pr/up/1", first.head)
+		self.pull(2, [{"a": "1\nTWO two\n3\nfour\n"}], base=first.head, needs="1")
+		plan = self.plan("integration", apply=True)
+		self.assertEqual([(state, detail) for _, state, detail in plan.rows], [("add", "as one commit"), ("add", "")])
+		self.assertEqual(self.file(plan.branch, "a"), "1\nTWO two\n3\nfour")
+		self.assertEqual(self.sh("log", "-1", "--format=%(trailers:key=Carried-from,valueonly)", plan.branch).count("up/"), 1)
+		self.plan("integration")
+		self.assertEqual(self.states, {1: "carried", 2: "carried"})
+
 	def stacked(self):
 		self.sh("switch", "-q", "--detach", f"{rm.NS}/pr/up/2")
 		sha = self.commit("pr 1 part 0", {"a": "1\n2\n3\n4\n5\n"})

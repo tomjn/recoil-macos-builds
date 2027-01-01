@@ -411,9 +411,10 @@ class Tracker:
 			tip = g("commit-tree", tree, "-p", tip, "-p", g("rev-parse", upstream + "^{commit}"), "-m", f"Merge {what} into {plan.branch}")
 			plan.merged = what
 		branch = Branch(g, start, self.master, upstream)
-		held = set()
+		held, added = set(), set()
 		for it in self.ordered():
 			state, missing = self.status(it, version, branch)
+			missing = [c for c in missing if c["sha"] not in added]  # an item it is built on may have just brought them
 			detail = ""
 			if state == "add":
 				blocked = [n for n in it.needs if (it.repo, n) in held]
@@ -435,6 +436,8 @@ class Tracker:
 							break
 						if tree != g("rev-parse", tip + "^{tree}"):
 							tip = self.copy([c], c["body"], tree, tip, it)
+					if state == "add":
+						added.update(c["sha"] for c in missing)
 					if state == "add" and tip == before:
 						state = "carried"
 			needed = state in ("conflict", "held") or (state in ("no", "empty") and self.wanted(it, version))
