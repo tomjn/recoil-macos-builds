@@ -20,6 +20,8 @@ PACKAGES = HERE / "packages"
 PULLS = HERE / "pulls.json"
 # Linux-only test programs that cannot compile on macOS. Any other compile failure stops the build.
 EXPECTED_FAILURES = ("test_ThreadPool", "test_Mutex")
+# Crashes the game at load on Apple Silicon: its AngelScript 2.36.1 cannot call C++ functions there.
+EXCLUDED_AIS = "^CircuitAI$"
 RELEASE = re.compile(r"\d{4}\.\d{2}\.\d{2}")
 NS = "refs/recoil-macos"
 TRAILER = "Carried-from"
@@ -633,6 +635,7 @@ def compile_and_package(cfg, git, plan, *, resume, keep, test, record):
 		f"-DCMAKE_C_COMPILER={brew}/bin/gcc-16", f"-DCMAKE_CXX_COMPILER={brew}/bin/g++-16", f"-DCMAKE_OSX_SYSROOT={sdk}",
 		f"-DOPENAL_INCLUDE_DIR={brew}/opt/openal-soft/include/AL", f"-DOPENAL_LIBRARY={brew}/opt/openal-soft/lib/libopenal.dylib",
 		"-DCMAKE_C_COMPILER_LAUNCHER=ccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
+		f"-DAI_EXCLUDE_REGEX={EXCLUDED_AIS}",
 		*([] if version == "integration" else [f"-DVERSION_OVERRIDE={version}"])], root, env)
 	text = step("compiling", log("compile"), ["ninja", "-C", build, "-k", "0", "-j", jobs], root, env, ok=(0, 1))
 	failed = re.findall(r"^FAILED: (?:\[code=\d+\] )?(\S+)", text, re.M)

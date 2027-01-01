@@ -35,6 +35,8 @@ A new version starts from the newest older release branch. That branch already h
 
 The script checks that the package reports the right version. It does not check that the build stays in sync with other players, so replay some recorded games before you share it.
 
+Packages leave out CircuitAI, the Zero-K AI, because it crashes the game at load on Apple Silicon. BARb, the AI for Beyond All Reason, is included.
+
 ## Look after the list
 
 This part is for the people who run the board. Everything except `status` needs the GitHub CLI, and `add` and `publish` need write access to the board:
