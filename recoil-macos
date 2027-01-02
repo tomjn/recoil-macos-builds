@@ -3,6 +3,8 @@
 import argparse
 import contextlib
 import datetime
+import gzip
+import hashlib
 import json
 import os
 import pathlib
@@ -23,6 +25,8 @@ EXPECTED_FAILURES = ("test_ThreadPool", "test_Mutex")
 # Crashes the game at load on Apple Silicon: its AngelScript 2.36.1 cannot call C++ functions there.
 EXCLUDED_AIS = "^CircuitAI$"
 RELEASE = re.compile(r"\d{4}\.\d{2}\.\d{2}")
+MANIFEST = "files.md5.gz"
+SETTINGS = "springsettings.cfg"
 NS = "refs/recoil-macos"
 TRAILER = "Carried-from"
 
@@ -681,6 +685,128 @@ def contents(cfg, git, plan, mesa, failures):
 	return "\n".join(lines) + "\n"
 
 
+# --- installing -----------------------------------------------------------
+
+def installed(root):
+	"""Engine folders in a Coilbox data folder: engine/<version> and engine/<platform>/<version>."""
+	return [d for pattern in ("engine/*", "engine/*/*") for d in sorted(root.glob(pattern)) if not d.is_symlink() and (d / "spring").is_file()]
+
+
+def is_integration(engine):
+	r = subprocess.run([str(engine / "spring"), "--version"], capture_output=True, text=True)
+	return r.stdout.strip().endswith("macos/integration")
+
+
+def find_package(version, packages):
+	"""The newest finished package of a version, and the version it reports."""
+	found = []
+	for path in packages.glob("*/recoil_*_arm64-macos"):
+		label = path.name.removeprefix("recoil_").removesuffix("_arm64-macos")
+		wanted = not RELEASE.fullmatch(label) if version == "integration" else label == version
+		if wanted and (path / MANIFEST).is_file():  # written last, so an unfinished package has none
+			found.append(((path / MANIFEST).stat().st_mtime, path, label))
+	if not found:
+		raise Stop(f"there is no package of {version}. Make one with: ./recoil-macos build {version}")
+	return max(found)[1:]
+
+
+def manifest(engine):
+	"""{file: md5} of everything the engine was packaged with."""
+	path = engine / MANIFEST
+	if not path.is_file():
+		raise Stop(f"{engine} has no {MANIFEST}, so its own files cannot be told from yours. Move it away and install again")
+	with gzip.open(path, "rt") as f:
+		return {name: md5 for md5, name in (l.rstrip("\n").split("  ./", 1) for l in f)}
+
+
+def keep_own_files(old, new):
+	"""Copy what the player or a game wrote in the old engine. An engine file the player edited is kept as .bak."""
+	shipped, kept, backups = manifest(old), 0, []
+	for f in sorted(old.rglob("*")):
+		name = str(f.relative_to(old))
+		if name == MANIFEST or not (f.is_symlink() or f.is_file()):
+			continue
+		if name != SETTINGS and name in shipped and hashlib.md5(f.read_bytes()).hexdigest() == shipped[name]:
+			continue
+		to = new / name
+		if name != SETTINGS and to.exists():
+			to = to.with_name(to.name + ".bak")
+			backups.append(str(to.relative_to(new)))
+		to.parent.mkdir(parents=True, exist_ok=True)
+		shutil.copy2(f, to, follow_symlinks=False)
+		kept += 1
+	return kept, backups
+
+
+def copy_settings(engines, new):
+	"""What Coilbox does for a new version: take the most recently used settings, key bindings and widget settings."""
+	for name in (SETTINGS, "uikeys.txt"):
+		files = [e / name for e in engines if (e / name).is_file() and (e / name).stat().st_size]
+		if files:
+			shutil.copy2(max(files, key=lambda f: f.stat().st_mtime), new / name)
+	config = new / "LuaUI/Config"
+	missing = [[f for f in (e / "LuaUI/Config").glob("*") if not (config / f.name).exists()] for e in engines]
+	if any(missing):
+		config.mkdir(parents=True, exist_ok=True)
+		for f in max(filter(None, missing), key=lambda files: max(f.stat().st_mtime for f in files)):
+			(shutil.copytree if f.is_dir() else shutil.copy2)(f, config / f.name)
+
+
+def install(version, root, replace, packages=PACKAGES):
+	if not root.is_dir():
+		raise Stop(f"there is no folder {root}. Start Coilbox once, or name its data folder with --to")
+	package, label = find_package(version, packages)
+	engines = installed(root)
+	dest = next((e for e in engines if e.name == label), root / "engine/macos_arm64" / label)
+	old, others = (dest if dest.exists() else None), []
+	if version == "integration":
+		others = sorted((e for e in engines if e != dest and is_integration(e)), key=lambda e: e.stat().st_mtime)
+		if replace and not old and others:
+			old = others.pop()
+	if old and not replace:
+		raise Stop(f"{dest} is already there. Add --replace to swap the engine and keep your settings, demos and logs")
+	if old:
+		running = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, check=True).stdout
+		if any(l.startswith(f"{old}/spring") for l in running.splitlines()):
+			raise Stop(f"{old} is running. Quit the game and try again")
+
+	# On the same disk as the engine, and outside engine/ so Coilbox does not list it.
+	staging = root / ".recoil-macos-install"
+	if (staging / "old").exists():
+		raise Stop(f"an earlier install was cut off. Your old engine is in {staging / 'old'}. Move it out, delete {staging} and try again")
+	if staging.exists():
+		shutil.rmtree(staging)
+	new = staging / "new"
+	try:
+		staging.mkdir()
+		shutil.copytree(package, new, symlinks=True)
+		kept, backups = keep_own_files(old, new) if old else (0, [])
+		if not old:
+			copy_settings(engines, new)
+		dest.parent.mkdir(parents=True, exist_ok=True)
+		if old:
+			old.rename(staging / "old")
+		try:
+			new.rename(dest)
+		except OSError:
+			if old:
+				(staging / "old").rename(old)
+			raise
+	except OSError as e:
+		raise Stop(f"could not install {label}, and nothing was changed: {e}")
+	finally:
+		if new.exists() and not (staging / "old").exists():
+			shutil.rmtree(staging)
+	shutil.rmtree(staging)
+	print(f"  installed {package}\n  in {dest}")
+	if old:
+		print(f"  replaced {old.name} and kept {kept} of your files")
+	for name in backups:
+		print(f"  you had changed {name.removesuffix('.bak')}, your copy is now {name}")
+	for e in others:
+		print(f"  an older integration build is still there: {e}" + ("" if replace else ", --replace swaps it"))
+
+
 # --- output ---------------------------------------------------------------
 
 def cell(text):
@@ -786,6 +912,10 @@ def main():
 	p.add_argument("--keep-build", action="store_true", help="keep the build directory afterwards, about 6 GB")
 	p.add_argument("--record", action="store_true", help="also write builds/<version>.md, for a build you publish")
 	p.add_argument("--no-test", action="store_true", help="skip the unit tests")
+	p = sub.add_parser("install", help="put a package you have built into Coilbox")
+	p.add_argument("versions", nargs="+")
+	p.add_argument("--replace", action="store_true", help="swap an older build that is already there, keeping settings, demos and logs")
+	p.add_argument("--to", type=pathlib.Path, default=pathlib.Path.home() / ".spring", metavar="FOLDER", help="Coilbox's data folder, default ~/.spring")
 	p = sub.add_parser("add", help="put pull requests on the board")
 	p.add_argument("pulls", nargs="+", help="number, URL or owner/repo#number")
 	p.add_argument("--dry-run", action="store_true")
@@ -798,6 +928,12 @@ def main():
 	for v in wanted:
 		if v != "integration" and not RELEASE.fullmatch(v):
 			raise Stop(f"not a version: {v}")
+
+	if args.command == "install":
+		for v in wanted:
+			print(v)
+			install(v, args.to.expanduser().resolve(), args.replace)
+		return
 
 	if args.command in ("build", "status"):
 		items, date = load_pulls()

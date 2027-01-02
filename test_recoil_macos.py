@@ -1,5 +1,9 @@
 """python3 -m unittest. Uses small temporary git repositories and no network."""
+import contextlib
+import gzip
+import hashlib
 import importlib.util
+import io
 import os
 import pathlib
 import subprocess
@@ -428,6 +432,130 @@ class Repo(unittest.TestCase):
 		(self.dir / "a").write_text("mine\n")
 		with self.assertRaisesRegex(rm.Stop, "uncommitted"):
 			self.plan("2026.09.03", apply=True)
+
+
+
+class Install(unittest.TestCase):
+	def setUp(self):
+		tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(tmp.cleanup)
+		self.packages, self.root = pathlib.Path(tmp.name) / "packages", pathlib.Path(tmp.name) / "data"
+		self.engines = self.root / "engine/macos_arm64"
+		self.engines.mkdir(parents=True)
+
+	def engine(self, path, build, reports="2026.09.03", **files):
+		files = {"spring": f"#!/bin/sh\necho 'spring version {reports}' # {build}\n", "springsettings.cfg": "", "LuaUI/Config/README": "r", "LuaUI/main.lua": "shipped"} | files
+		for name, text in files.items():
+			self.write(path / name, text)
+		(path / "spring").chmod(0o755)
+		(path / "maps").mkdir()
+		with gzip.open(path / rm.MANIFEST, "wt") as f:
+			for name, text in files.items():
+				f.write(f"{hashlib.md5(text.encode()).hexdigest()}  ./{name}\n")
+		return path
+
+	def package(self, label, build, day="2027-01-01", **kw):
+		return self.engine(self.packages / day / f"recoil_{label}_arm64-macos", build, **kw)
+
+	def write(self, path, text, age=0):
+		path.parent.mkdir(parents=True, exist_ok=True)
+		path.write_text(text)
+		os.utime(path, (1_700_000_000 - age,) * 2)
+
+	def install(self, version, replace=False):
+		out = io.StringIO()
+		with contextlib.redirect_stdout(out):
+			rm.install(version, self.root, replace, self.packages)
+		self.assertFalse((self.root / ".recoil-macos-install").exists())
+		return out.getvalue()
+
+	def tree(self, path):
+		return {str(f.relative_to(path)): f.read_bytes() for f in path.rglob("*") if f.is_file()}
+
+	def test_new_version_starts_with_the_last_used_settings(self):
+		for name, age in (("2026.07.04", 50), ("2026.09.02", 5)):
+			old = self.engine(self.engines / name, "x")
+			self.write(old / "springsettings.cfg", name, age)
+			self.write(old / "uikeys.txt", name, age)
+			self.write(old / "LuaUI/Config/BYAR.lua", name, age)
+			self.write(old / "demos/a.sdfz", "demo")
+		self.package("2026.09.03", "old")
+		os.utime(self.packages / "2027-01-01/recoil_2026.09.03_arm64-macos" / rm.MANIFEST, (1, 1))
+		self.package("2026.09.03", "new", "2027-01-02")
+		self.install("2026.09.03")
+		got = self.engines / "2026.09.03"
+		self.assertIn("# new", (got / "spring").read_text())
+		self.assertTrue((got / "maps").is_dir() and os.access(got / "spring", os.X_OK))
+		for name in ("springsettings.cfg", "uikeys.txt", "LuaUI/Config/BYAR.lua"):
+			self.assertEqual((got / name).read_text(), "2026.09.02")
+		self.assertFalse((got / "demos").exists())
+
+	def test_replace_swaps_the_engine_and_keeps_the_players_files(self):
+		old = self.engine(self.engines / "2026.09.03", "old", **{"AI/CircuitAI/lib": "crashes", "LuaUI/widgets.lua": "v1"})
+		for name, text in (("springsettings.cfg", "mine"), ("LuaUI/Config/BYAR.lua", "mine"), ("demos/a.sdfz", "demo"), ("LuaUI/main.lua", "edited")):
+			self.write(old / name, text)
+		self.package("2026.09.03", "new", **{"LuaUI/widgets.lua": "v2"})
+		before = self.tree(old)
+		with self.assertRaisesRegex(rm.Stop, "--replace"):
+			self.install("2026.09.03")
+		self.assertEqual(self.tree(old), before)
+		out = self.install("2026.09.03", replace=True)
+		self.assertIn("LuaUI/main.lua.bak", out)
+		got = {k: v.decode() for k, v in self.tree(old).items() if k != rm.MANIFEST}
+		self.assertIn("# new", got.pop("spring"))
+		self.assertEqual(got, {"springsettings.cfg": "mine", "LuaUI/Config/BYAR.lua": "mine", "LuaUI/Config/README": "r", "demos/a.sdfz": "demo",
+			"LuaUI/main.lua": "shipped", "LuaUI/main.lua.bak": "edited", "LuaUI/widgets.lua": "v2"})
+
+	def test_integration_replaces_the_build_used_last(self):
+		label = lambda n: f"2026.11.13-{n}-gabcdef{n}"
+		for n, age in ((1, 50), (2, 5)):
+			old = self.engine(self.engines / label(n), "old", f"{label(n)} macos/integration")
+			self.write(old / "demos/a.sdfz", str(n))
+			os.utime(old, (1_700_000_000 - age,) * 2)
+		release = self.engine(self.engines / "2026.11.13", "release", "2026.11.13")
+		self.package(label(3), "new", reports=f"{label(3)} macos/integration")
+		out = self.install("integration", replace=True)
+		self.assertEqual({e.name for e in self.engines.iterdir()}, {label(1), label(3), release.name})
+		self.assertEqual((self.engines / label(3) / "demos/a.sdfz").read_text(), "2")
+		self.assertIn(label(1), out)
+
+	def test_a_failed_install_leaves_the_old_engine(self):
+		old = self.engine(self.engines / "2026.09.03", "old")
+		self.package("2026.09.03", "new")
+		before, rename = self.tree(old), pathlib.Path.rename
+		def broken(path, to):
+			if path.name == "new":
+				raise OSError("disk full")
+			return rename(path, to)
+		with mock.patch.object(pathlib.Path, "rename", broken), self.assertRaisesRegex(rm.Stop, "nothing was changed"):
+			self.install("2026.09.03", replace=True)
+		self.assertEqual(self.tree(old), before)
+		with mock.patch.object(pathlib.Path, "rename", lambda path, to: rename(path, to) if path.name != "new" else (_ for _ in ()).throw(KeyboardInterrupt)), self.assertRaises(KeyboardInterrupt):
+			self.install("2026.09.03", replace=True)
+		self.assertEqual(self.tree(self.root / ".recoil-macos-install/old"), before)
+		with self.assertRaisesRegex(rm.Stop, "cut off"):
+			self.install("2026.09.03", replace=True)
+		self.assertEqual(self.tree(self.root / ".recoil-macos-install/old"), before)
+
+	def test_command_line(self):
+		for extra, want in (([], (pathlib.Path.home() / ".spring").resolve()), (["--to", str(self.root)], self.root.resolve())):
+			with mock.patch.object(rm.sys, "argv", ["recoil-macos", "install", "integration", "--replace", *extra]), \
+					mock.patch.object(rm, "install") as install, contextlib.redirect_stdout(io.StringIO()):
+				rm.main()
+			install.assert_called_once_with("integration", want, True)
+
+	def test_refuses_when_it_cannot_be_sure(self):
+		with self.assertRaisesRegex(rm.Stop, "build 2026.09.03"):
+			self.install("2026.09.03")
+		self.package("2026.09.03", "new")
+		old = self.engine(self.engines / "2026.09.03", "old")
+		ps = mock.Mock(stdout=f"{old}/spring --config x\n")
+		with mock.patch.object(rm.subprocess, "run", return_value=ps), self.assertRaisesRegex(rm.Stop, "running"):
+			self.install("2026.09.03", replace=True)
+		(old / rm.MANIFEST).unlink()
+		with self.assertRaisesRegex(rm.Stop, "cannot be told"):
+			self.install("2026.09.03", replace=True)
+		self.assertTrue((old / "spring").exists())
 
 
 if __name__ == "__main__":

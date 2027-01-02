@@ -37,6 +37,19 @@ The script checks that the package reports the right version. It does not check 
 
 Packages leave out CircuitAI, the Zero-K AI, because it crashes the game at load on Apple Silicon. BARb, the AI for Beyond All Reason, is included.
 
+## Play it in Coilbox
+
+```sh
+./recoil-macos install 2026.09.03             # add the newest package of this version
+./recoil-macos install 2026.09.03 --replace   # swap an older build that is already there
+```
+
+`--replace` swaps the engine and keeps your settings, key bindings, widget settings, demos, screenshots and logs. If you had edited one of the engine's own files, your copy is kept next to the new one as `.bak`. Quit the game first, and restart Coilbox afterwards.
+
+Use `integration` as the version for the test build. Each integration build has its own version number, so without `--replace` they pile up. With it, the one you used last is swapped and any others are listed.
+
+A version that was not there before starts with the settings you used last, the same as when Coilbox downloads one. Engines go in `~/.spring`. If Coilbox uses another data folder, add `--to <folder>`.
+
 ## Look after the list
 
 This part is for the people who run the board. Everything except `status` needs the GitHub CLI, and `add` and `publish` need write access to the board:
